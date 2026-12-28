@@ -415,6 +415,246 @@ struct ZcodeTaskStoreTests {
         #expect(done.lastActivity == t0.addingTimeInterval(10)) // post-turn heartbeat ignored
     }
 
+    // MARK: - Fast attention lane (blocked on user)
+
+    @Test
+    @MainActor
+    func modelRequestCompletedInsideAnOpenTurnAnchorsTheBlockedCandidate() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let completed = t0.addingTimeInterval(30)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_wait", event: "turn.started", date: t0),
+            .init(sessionId: "sess_wait", event: "model.request.completed", date: completed)
+        ], into: &sessions, now: completed)
+        let state = try #require(sessions["sess_wait"])
+        #expect(state.turnBlockedCandidateAt == completed) // anchored at the event's date
+        #expect(state.lastActivity == completed) // it is a heartbeat: it also refreshes
+        #expect(state.turnActive == true)
+    }
+
+    @Test
+    @MainActor
+    func clearingEventsResetTheBlockedCandidate() throws {
+        // tool.call.started is not a heartbeat — it clears the anchor
+        // without refreshing lastActivity and without creating state;
+        // the heartbeats clear it while keeping the turn open;
+        // turn.completed/turn.failed clear it and close the turn.
+        let cases: [(event: String, closesTurn: Bool)] = [
+            ("tool.call.started", false),
+            ("model.request.started", false),
+            ("tool.permission.resolved", false),
+            ("turn.completed", true),
+            ("turn.failed", true),
+        ]
+        for (index, testCase) in cases.enumerated() {
+            let t0 = Date(timeIntervalSince1970: 1_800_000_000 + Double(index) * 1_000)
+            let anchored = t0.addingTimeInterval(10)
+            let cleared = t0.addingTimeInterval(20)
+            var sessions: [String: TaskMonitor.SessionState] = [:]
+            TaskMonitor.fold([
+                .init(sessionId: "sess_clear", event: "turn.started", date: t0),
+                .init(sessionId: "sess_clear", event: "model.request.completed", date: anchored),
+                .init(sessionId: "sess_clear", event: testCase.event, date: cleared)
+            ], into: &sessions, now: cleared)
+            let state = try #require(sessions["sess_clear"], Comment(rawValue: testCase.event))
+            #expect(state.turnBlockedCandidateAt == nil, Comment(rawValue: testCase.event))
+            if testCase.closesTurn {
+                #expect(state.turnActive == false, Comment(rawValue: testCase.event))
+            } else {
+                #expect(state.turnActive == true, Comment(rawValue: testCase.event))
+                if testCase.event == "tool.call.started" {
+                    #expect(state.lastActivity == anchored) // not a heartbeat: no refresh
+                }
+            }
+        }
+    }
+
+    @Test
+    func blockedCandidateAgesIntoNeedsAttentionExactlyAtTheThreshold() {
+        let anchored = Date(timeIntervalSince1970: 1_800_000_000)
+        let state = TaskMonitor.SessionState(
+            lastActivity: anchored,
+            turnActive: true,
+            turnBlockedCandidateAt: anchored
+        )
+        // 19 s past the anchor: still a running turn.
+        #expect(TaskMonitor.status(
+            for: state, fallback: .unknown,
+            now: anchored.addingTimeInterval(19)
+        ) == .running)
+        // Exactly at blockedOnUserThreshold: the wait surfaces.
+        #expect(TaskMonitor.status(
+            for: state, fallback: .unknown,
+            now: anchored.addingTimeInterval(TaskMonitor.blockedOnUserThreshold)
+        ) == .needsAttention)
+    }
+
+    @Test
+    @MainActor
+    func silenceAfterToolCallStartNeverFiresTheFastLaneButTheStallLaneFlagsAtThreeMinutes() async throws {
+        let url = try makeFixtureDatabase([])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // Regression-critical anti-false-positive: a tool call after model
+        // completion clears the anchor, so the fast lane can never fire on
+        // a long silent tool execution — the status stays .running. The
+        // old multi-minute stall lane still applies to the session as a
+        // whole: past 180 s of silence (this one sits at ~295 s) it flags
+        // the session as needs attention via stalledTaskIDs.
+        let events: [CliSessionEvent] = [
+            .init(sessionId: "sess_tool", event: "turn.started", date: Date().addingTimeInterval(-300)),
+            .init(sessionId: "sess_tool", event: "model.request.completed", date: Date().addingTimeInterval(-298)),
+            .init(sessionId: "sess_tool", event: "tool.call.started", date: Date().addingTimeInterval(-295)),
+        ]
+        let monitor = TaskMonitor(
+            store: ZcodeTaskStore(databaseURL: url),
+            pollInterval: .milliseconds(200),
+            logSource: { events }
+        )
+        monitor.start()
+        try await waitUntil(timeout: .seconds(1)) {
+            monitor.tasks.map(\.id) == ["sess_tool"] && monitor.stalledTaskIDs == ["sess_tool"]
+        }
+        // Fast lane: no anchor survived the tool call, so the derived
+        // status is plain running — the blocked lane did not fire.
+        #expect(monitor.tasks[0].status == .running)
+        // The stall lane is what carries the attention signal at this age.
+        #expect(monitor.needsAttentionTasks.map(\.id) == ["sess_tool"])
+        #expect(monitor.runningTasks.map(\.id) == ["sess_tool"])
+        monitor.stop()
+    }
+
+    @Test
+    @MainActor
+    func closedTurnNeverAnchorsTheBlockedCandidate() throws {
+        // turn.started → turn.completed → model.request.completed: the
+        // heartbeat is ignored for an ended turn (a real new turn logs
+        // turn.started first), so no anchor exists and the derivation
+        // falls through to the fallback status.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_done", event: "turn.started", date: t0),
+            .init(sessionId: "sess_done", event: "turn.completed", date: t0.addingTimeInterval(10)),
+            .init(sessionId: "sess_done", event: "model.request.completed", date: t0.addingTimeInterval(50))
+        ], into: &sessions, now: t0.addingTimeInterval(50))
+        let done = try #require(sessions["sess_done"])
+        #expect(done.turnActive == false)
+        #expect(done.turnBlockedCandidateAt == nil)
+        #expect(TaskMonitor.status(for: done, fallback: .idle, now: t0.addingTimeInterval(60)) == .idle)
+    }
+
+    @Test
+    func needsAttentionFallbackWinsOverTheBlockedLane() {
+        // sqlite needs_attention overrides everything — even a blocked
+        // candidate already past the threshold lands on the same status
+        // via the old rule, not the fast lane.
+        let anchored = Date(timeIntervalSince1970: 1_800_000_000)
+        let state = TaskMonitor.SessionState(
+            lastActivity: anchored,
+            turnActive: true,
+            turnBlockedCandidateAt: anchored
+        )
+        #expect(TaskMonitor.status(
+            for: state, fallback: .needsAttention,
+            now: anchored.addingTimeInterval(60)
+        ) == .needsAttention)
+    }
+
+    @Test
+    @MainActor
+    func toolCallCompletedAfterSequentialPermissionDialogReanchorsSoTheSecondWaitLightsTheFastLane() throws {
+        // Two permission dialogs queued in one model response: after the
+        // first confirmation the model stays silent, so the second wait
+        // must re-anchor on its own tool.call.completed and still light
+        // the "!" exactly at the threshold.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let toolCompleted = t0.addingTimeInterval(30)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_seq", event: "turn.started", date: t0),
+            .init(sessionId: "sess_seq", event: "model.request.completed", date: t0.addingTimeInterval(20)),
+            .init(sessionId: "sess_seq", event: "tool.permission.resolved", date: t0.addingTimeInterval(25)),
+            .init(sessionId: "sess_seq", event: "tool.call.started", date: t0.addingTimeInterval(26)),
+            .init(sessionId: "sess_seq", event: "tool.call.completed", date: toolCompleted)
+        ], into: &sessions, now: toolCompleted)
+        let state = try #require(sessions["sess_seq"])
+        #expect(state.turnBlockedCandidateAt == toolCompleted) // anchored at the tool completion's date
+        #expect(state.turnActive == true)
+        // 19 s past the re-anchor: still a running turn.
+        #expect(TaskMonitor.status(
+            for: state, fallback: .unknown,
+            now: toolCompleted.addingTimeInterval(19)
+        ) == .running)
+        // Exactly at the threshold: the second wait surfaces.
+        #expect(TaskMonitor.status(
+            for: state, fallback: .unknown,
+            now: toolCompleted.addingTimeInterval(TaskMonitor.blockedOnUserThreshold)
+        ) == .needsAttention)
+    }
+
+    @Test
+    @MainActor
+    func nextHeartbeatAfterToolCallCompletionClearsTheReanchoredCandidate() throws {
+        // The tool completion anchors, but the next iteration's heartbeat
+        // (model.request.started, ~10 ms later) clears it — one minute
+        // later the fast lane is still silent.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_next", event: "turn.started", date: t0),
+            .init(sessionId: "sess_next", event: "model.request.completed", date: t0.addingTimeInterval(5)),
+            .init(sessionId: "sess_next", event: "tool.call.started", date: t0.addingTimeInterval(8)),
+            .init(sessionId: "sess_next", event: "tool.call.completed", date: t0.addingTimeInterval(10)),
+            .init(sessionId: "sess_next", event: "model.request.started", date: t0.addingTimeInterval(10.01))
+        ], into: &sessions, now: t0.addingTimeInterval(70))
+        let state = try #require(sessions["sess_next"])
+        #expect(state.turnBlockedCandidateAt == nil)
+        #expect(TaskMonitor.status(
+            for: state, fallback: .unknown,
+            now: t0.addingTimeInterval(70)
+        ) == .running)
+    }
+
+    @Test
+    @MainActor
+    func toolCallCompletionIsNotAHeartbeatSoLastActivityStaysPut() throws {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_noop", event: "turn.started", date: t0),
+            .init(sessionId: "sess_noop", event: "tool.call.completed", date: t0.addingTimeInterval(10))
+        ], into: &sessions, now: t0.addingTimeInterval(10))
+        let state = try #require(sessions["sess_noop"])
+        #expect(state.lastActivity == t0) // not a heartbeat: no refresh
+        #expect(state.turnActive == true)
+        #expect(state.turnBlockedCandidateAt == t0.addingTimeInterval(10))
+    }
+
+    @Test
+    @MainActor
+    func toolCallCompletionOutsideAnOpenTurnOrWithoutStateIsInert() throws {
+        // After turn.completed: no anchor, the fallback status stands.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        var sessions: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_done", event: "turn.started", date: t0),
+            .init(sessionId: "sess_done", event: "turn.completed", date: t0.addingTimeInterval(10)),
+            .init(sessionId: "sess_done", event: "tool.call.completed", date: t0.addingTimeInterval(50))
+        ], into: &sessions, now: t0.addingTimeInterval(50))
+        let done = try #require(sessions["sess_done"])
+        #expect(done.turnBlockedCandidateAt == nil)
+        #expect(TaskMonitor.status(for: done, fallback: .idle, now: t0.addingTimeInterval(60)) == .idle)
+
+        // No prior state: the event is ignored and no state is created.
+        var empty: [String: TaskMonitor.SessionState] = [:]
+        TaskMonitor.fold([
+            .init(sessionId: "sess_ghost", event: "tool.call.completed", date: t0.addingTimeInterval(10))
+        ], into: &empty, now: t0.addingTimeInterval(10))
+        #expect(empty["sess_ghost"] == nil)
+    }
+
     // MARK: - Synthetic restart-recovery turns
 
     @Test
@@ -1052,6 +1292,236 @@ struct ZcodeTaskStoreTests {
         try await waitUntil(timeout: .seconds(1.5)) { store.loadCount >= 2 }
         #expect(store.loadCount >= 2)
         monitor.stop()
+    }
+
+    // MARK: - Subagent attention inheritance
+
+    @Test
+    @MainActor
+    func blockedSubagentLightsItsParentRowNeedsAttention() async throws {
+        let url = try makeFixtureDatabase([
+            FixtureRow(id: "sess_parent", title: "Parent", status: "completed", workspace: "/w/p", updatedAt: 1_600_000_000_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // THE regression: a blocked subagent is never rendered itself —
+        // its wait-on-user must surface on the parent's row.
+        let events: [CliSessionEvent] = [
+            .init(sessionId: "sess_parent", event: "turn.started", date: Date().addingTimeInterval(-30)),
+            .init(sessionId: "sess_subagent_agent_x", event: "turn.started",
+                  date: Date().addingTimeInterval(-30), parentSessionId: "sess_parent"),
+            .init(sessionId: "sess_subagent_agent_x", event: "model.request.completed",
+                  date: Date().addingTimeInterval(-21)) // past the 20 s anchor threshold
+        ]
+        let monitor = TaskMonitor(
+            store: ZcodeTaskStore(databaseURL: url),
+            pollInterval: .milliseconds(200),
+            logSource: { events }
+        )
+        monitor.start()
+        try await waitUntil(timeout: .seconds(1)) { monitor.needsAttentionTasks.map(\.id) == ["sess_parent"] }
+        #expect(monitor.needsAttentionTasks.map(\.id) == ["sess_parent"])
+        let parent = try #require(monitor.tasks.first { $0.id == "sess_parent" })
+        #expect(parent.status == .needsAttention)
+        // The wait still counts as work: the subagent stays attributed.
+        #expect(monitor.activeSubagentCount(forParent: "sess_parent") == 1)
+        monitor.stop()
+    }
+
+    @Test
+    @MainActor
+    func resolvingSubagentDialogReturnsParentToRunning() async throws {
+        let url = try makeFixtureDatabase([
+            FixtureRow(id: "sess_parent", title: "Parent", status: "completed", workspace: "/w/p", updatedAt: 1_600_000_000_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        // Block the subagent first, then the user answers: the subagent's
+        // tool.call.started clears its anchor and the parent drops out of
+        // attention — back to running with its +N intact.
+        var events: [CliSessionEvent] = [
+            .init(sessionId: "sess_parent", event: "turn.started", date: Date().addingTimeInterval(-30)),
+            .init(sessionId: "sess_subagent_agent_x", event: "turn.started",
+                  date: Date().addingTimeInterval(-30), parentSessionId: "sess_parent"),
+            .init(sessionId: "sess_subagent_agent_x", event: "model.request.completed",
+                  date: Date().addingTimeInterval(-21))
+        ]
+        let monitor = TaskMonitor(
+            store: ZcodeTaskStore(databaseURL: url),
+            pollInterval: .milliseconds(200),
+            logSource: { events }
+        )
+        monitor.start()
+        try await waitUntil(timeout: .seconds(1)) { monitor.needsAttentionTasks.map(\.id) == ["sess_parent"] }
+
+        events += [
+            .init(sessionId: "sess_subagent_agent_x", event: "tool.call.started", date: Date())
+        ]
+        try await waitUntil(timeout: .seconds(1)) {
+            monitor.tasks.first { $0.id == "sess_parent" }?.status == .running
+        }
+        #expect(monitor.needsAttentionTasks.isEmpty)
+        #expect(monitor.activeSubagentCount(forParent: "sess_parent") == 1) // +N intact
+        monitor.stop()
+    }
+
+    @Test
+    @MainActor
+    func attentionSubagentParentsResolvesNestedChainToTheRoot() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // Sub B (blocked) points at sub A, which points at the root main
+        // session: the root inherits the wait, not the intermediate sub.
+        let sessions: [String: TaskMonitor.SessionState] = [
+            "sess_subagent_agent_b": .init(lastActivity: t0.addingTimeInterval(-21), turnActive: true,
+                                           turnBlockedCandidateAt: t0.addingTimeInterval(-21),
+                                           parentSessionId: "sess_subagent_agent_a"),
+            "sess_subagent_agent_a": .init(lastActivity: t0, turnActive: true,
+                                           parentSessionId: "sess_root")
+        ]
+
+        let parents = TaskMonitor.attentionSubagentParents(sessions: sessions, now: t0)
+
+        #expect(parents == ["sess_root"])
+    }
+
+    @Test
+    @MainActor
+    func calmSubagentNeverLightsItsParent() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        // Recent heartbeat, no blocked anchor — ordinary subagent work.
+        let sessions: [String: TaskMonitor.SessionState] = [
+            "sess_subagent_agent_a": .init(lastActivity: t0, turnActive: true,
+                                           turnBlockedCandidateAt: nil,
+                                           parentSessionId: "sess_parent")
+        ]
+
+        #expect(TaskMonitor.attentionSubagentParents(sessions: sessions, now: t0).isEmpty)
+
+        // The parent's row keeps reading as plain running work.
+        let rows = [ZcodeTask(id: "sess_parent", title: "Parent",
+                              status: .completed, workspacePath: "/w/p", updatedAt: t0)]
+        let merged = TaskMonitor.merged(rows: rows, sessions: sessions, now: t0)
+        #expect(merged.count == 1)
+        #expect(merged[0].status == .running)
+        #expect(merged[0].updatedAt == t0)
+    }
+
+    @Test
+    @MainActor
+    func unresolvableAttentionChainsInsertNothing() {
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let blocked: TaskMonitor.SessionState = .init(lastActivity: t0.addingTimeInterval(-21), turnActive: true,
+                                                      turnBlockedCandidateAt: t0.addingTimeInterval(-21),
+                                                      parentSessionId: nil)
+        let sessions: [String: TaskMonitor.SessionState] = [
+            // No parent recorded at all.
+            "sess_subagent_agent_orphan": blocked,
+            // Chain cycles between two subagents.
+            "sess_subagent_agent_x": .init(lastActivity: t0.addingTimeInterval(-21), turnActive: true,
+                                           turnBlockedCandidateAt: t0.addingTimeInterval(-21),
+                                           parentSessionId: "sess_subagent_agent_y"),
+            "sess_subagent_agent_y": .init(lastActivity: t0.addingTimeInterval(-21), turnActive: true,
+                                           turnBlockedCandidateAt: t0.addingTimeInterval(-21),
+                                           parentSessionId: "sess_subagent_agent_x"),
+            // Parent link points at a pruned subagent (no state).
+            "sess_subagent_agent_leaf": .init(lastActivity: t0.addingTimeInterval(-21), turnActive: true,
+                                              turnBlockedCandidateAt: t0.addingTimeInterval(-21),
+                                              parentSessionId: "sess_subagent_agent_lost")
+        ]
+
+        // No crash, no subagent id ever surfaced as a parent.
+        #expect(TaskMonitor.attentionSubagentParents(sessions: sessions, now: t0).isEmpty)
+    }
+
+    // MARK: - activeStatusGroups (pure grouping seam)
+
+    /// Builds a minimal task for grouping tests; the helper exists so each
+    /// assertion stays focused on id/status/stall membership.
+    private func makeTask(_ id: String, _ status: ZcodeTask.TaskStatus) -> ZcodeTask {
+        ZcodeTask(
+            id: id,
+            title: "Task \(id)",
+            status: status,
+            workspacePath: "/w/\(id)",
+            updatedAt: Date(timeIntervalSince1970: 1_800_000_000)
+        )
+    }
+
+    @Test
+    func needsAttentionStatusGroupsIntoAttention() {
+        let groups = TaskMonitor.activeStatusGroups(
+            [makeTask("t_attn", .needsAttention)],
+            stalled: []
+        )
+        #expect(groups.attention.map(\.id) == ["t_attn"])
+        #expect(groups.running.isEmpty)
+    }
+
+    @Test
+    func stalledRunningTaskGroupsIntoAttention() {
+        // THE regression case: a running-kind task whose session is
+        // stall-flagged must group under ATTENTION — matching the row
+        // marker ("!") and `needsAttentionTasks` — never under RUNNING.
+        let groups = TaskMonitor.activeStatusGroups(
+            [makeTask("sess_stalled", .running)],
+            stalled: ["sess_stalled"]
+        )
+        #expect(groups.attention.map(\.id) == ["sess_stalled"])
+        #expect(groups.running.isEmpty)
+    }
+
+    @Test
+    func runningTaskWithoutStallGroupsIntoRunning() {
+        let groups = TaskMonitor.activeStatusGroups(
+            [makeTask("sess_live", .running)],
+            stalled: ["sess_other"]
+        )
+        #expect(groups.running.map(\.id) == ["sess_live"])
+        #expect(groups.attention.isEmpty)
+    }
+
+    @Test
+    func groupsAreExhaustiveAndDisjointOverMixedActiveSet() {
+        let active = [
+            makeTask("t_run", .running),
+            makeTask("t_attn", .needsAttention),
+            makeTask("t_stalled", .running),   // running-kind but stalled
+            makeTask("t_queued", .queued),
+        ]
+        let stalled: Set<String> = ["t_stalled"]
+        let groups = TaskMonitor.activeStatusGroups(active, stalled: stalled)
+
+        // Exhaustive: same ids, same count.
+        #expect(groups.running.count + groups.attention.count == active.count)
+        #expect(Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0) }).keys.count == active.count)
+        let groupedIDs = groups.running.map(\.id) + groups.attention.map(\.id)
+        #expect(Set(groupedIDs) == Set(active.map(\.id)))
+        #expect(groupedIDs.count == active.count)
+        // Disjoint: no id appears in both groups.
+        #expect(Set(groups.running.map(\.id)).isDisjoint(with: groups.attention.map(\.id)))
+        // Correct bucket per task.
+        #expect(Set(groups.attention.map(\.id)) == ["t_attn", "t_stalled"])
+        #expect(Set(groups.running.map(\.id)) == ["t_run", "t_queued"])
+    }
+
+    @Test
+    func orderIsPreservedWithinEachGroup() {
+        let active = [
+            makeTask("t_run_1", .running),
+            makeTask("t_attn_1", .needsAttention),
+            makeTask("t_run_2", .queued),
+            makeTask("t_attn_2", .running),   // stalled below
+        ]
+        let groups = TaskMonitor.activeStatusGroups(active, stalled: ["t_attn_2"])
+        #expect(groups.running.map(\.id) == ["t_run_1", "t_run_2"])
+        #expect(groups.attention.map(\.id) == ["t_attn_1", "t_attn_2"])
+    }
+
+    @Test
+    func emptyInputYieldsEmptyGroups() {
+        let groups = TaskMonitor.activeStatusGroups([], stalled: ["sess_ghost"])
+        #expect(groups.running.isEmpty)
+        #expect(groups.attention.isEmpty)
     }
 }
 

@@ -240,19 +240,20 @@ struct QuotaMenuContent: View {
 
     // MARK: - Sections
 
-    /// The tasks block: a quiet uppercase label header, then the rows
-    /// with ongoing activity — or, when none, an equally quiet
-    /// placeholder line (the rows stay primary so active work stands
-    /// out). An activity view, not a history — finished/idle tasks are
-    /// intentionally hidden: the filter keeps rows whose status is
-    /// running-kind or needs_attention (statuses are derived in
-    /// `TaskMonitor.merged`, whose doc covers the derivations; parents
-    /// with active subagents and stalled sessions both surface as
-    /// running there, so they stay listed). The predicate lives here in
-    /// the view by design. Rows are informational only — plain text, no
-    /// click action (the client's only external open channel opens the
-    /// workspace, not the task, behind a trust dialog; launching the
-    /// app remains the "Open" button below).
+    /// The tasks block: a quiet uppercase label header, then rows
+    /// grouped by status — running work first, then rows that need
+    /// attention, then the latest completed (a status panel, not a
+    /// history log; empty groups hide entirely). The running and
+    /// attention groups share today's 8-row activity budget, split by
+    /// `TaskMonitor.activeStatusGroups` — one app-wide definition of
+    /// attention (needs_attention status OR a stalled session, the
+    /// same precedence the row marker and the menu bar's "!" apply;
+    /// statuses derive in `TaskMonitor.merged`, where parents with
+    /// active subagents stay listed); other statuses stay invisible.
+    /// Rows are informational only — plain text, no click action (the
+    /// client's only external open channel opens the workspace, not
+    /// the task, behind a trust dialog; launching the app remains the
+    /// "Open" button below).
     @ViewBuilder
     private var taskSection: some View {
         Text("ZCode Tasks")
@@ -260,35 +261,65 @@ struct QuotaMenuContent: View {
             .textCase(.uppercase)
             .kerning(0.8)
             .foregroundStyle(.tertiary)
-        if let taskMonitor {
-            // Working now or waiting for the user — applied before the
-            // row cap so the limit counts only active rows.
-            let activeTasks = taskMonitor.tasks.filter {
-                $0.status.isRunningKind || $0.status.requiresAttention
-            }
-            if taskMonitor.lastError != nil {
-                Text("Tasks unavailable")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            } else if activeTasks.isEmpty {
-                Text("No active tasks")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-            } else {
-                ForEach(activeTasks.prefix(8)) { task in
-                    TaskRow(
-                        task: task,
-                        isStalled: taskMonitor.stalledTaskIDs.contains(task.id),
-                        subagents: taskMonitor.activeSubagentCount(forParent: task.id),
-                        now: model.now
-                    )
-                }
-            }
-        } else {
-            Text("No active tasks")
+        // Merged list, newest-first; no monitor means no tasks at all.
+        let tasks = taskMonitor?.tasks ?? []
+        // Activity budget as today: running-kind plus needs_attention,
+        // capped before the split (the limit counts only active rows).
+        let activeTasks = tasks
+            .filter { $0.status.isRunningKind || $0.status.requiresAttention }
+            .prefix(8)
+        // One app-wide definition of attention: needs_attention status OR
+        // a stalled session — the same precedence the row marker and the
+        // menu bar's "!" apply.
+        let statusGroups = TaskMonitor.activeStatusGroups(
+            Array(activeTasks),
+            stalled: taskMonitor?.stalledTaskIDs ?? []
+        )
+        // Completed status panel: latest 3 only, not a history log.
+        let completedTasks = tasks.filter { $0.status == .completed }.prefix(3)
+        if taskMonitor?.lastError != nil {
+            Text("Tasks unavailable")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+        } else if statusGroups.running.isEmpty && statusGroups.attention.isEmpty && completedTasks.isEmpty {
+            Text("No tasks")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        } else {
+            VStack(alignment: .leading, spacing: 4) {
+                taskGroup("RUNNING", tasks: statusGroups.running)
+                taskGroup("NEEDS ATTENTION", tasks: statusGroups.attention)
+                taskGroup("COMPLETED", tasks: completedTasks)
+            }
         }
+    }
+
+    /// One status group: its uppercase label, then the group's rows —
+    /// hidden entirely when the group is empty. The label mirrors the
+    /// section header's quiet style so the hierarchy reads by position.
+    @ViewBuilder
+    private func taskGroup(_ label: String, tasks: some RandomAccessCollection<ZcodeTask>) -> some View {
+        if !tasks.isEmpty {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .textCase(.uppercase)
+                .kerning(0.8)
+                .foregroundStyle(.tertiary)
+            ForEach(tasks) { task in
+                taskRow(task)
+            }
+        }
+    }
+
+    /// One row, wired to the monitor's live stall flags and subagent
+    /// counts (the nils only apply when the monitor itself is absent).
+    private func taskRow(_ task: ZcodeTask) -> some View {
+        TaskRow(
+            task: task,
+            isStalled: taskMonitor?.stalledTaskIDs.contains(task.id) ?? false,
+            subagents: taskMonitor?.activeSubagentCount(forParent: task.id) ?? 0,
+            now: model.now
+        )
     }
 
     /// The footer: four equal-width actions in one row — uniform small
@@ -637,10 +668,12 @@ private struct QuotaHeader: View {
 /// opens the workspace, not the task, behind a trust dialog; launching
 /// the app remains the "Open" button in the popover). The "!"
 /// marks needs_attention rows and stalled log sessions alike (it wins
-/// over the running reading); "▶" marks running-kind work; "·" is the
-/// defensive default for statuses the section's activity filter never
-/// passes through. The "+N" segment appears only while subagent sessions
-/// are working under the task; their attributed work keeps the parent
+/// over the running reading); "▶" marks running-kind work; completed
+/// rows carry a quiet secondary check mark (never green — red stays
+/// reserved for attention); "·" is the defensive default for statuses
+/// the grouping never passes through. The "+N" segment appears only
+/// while subagent sessions are working under the task; their attributed
+/// work keeps the parent
 /// running (▶) and never stalled meanwhile (see
 /// `TaskMonitor.subagentActivityByParent`).
 private struct TaskRow: View {
@@ -652,6 +685,8 @@ private struct TaskRow: View {
         case running
         /// Needs the user (needs_attention or stalled) — "!", red, bold.
         case attention
+        /// Finished work — check mark, secondary, quiet.
+        case completed
         /// Everything else — "·", secondary.
         case idle
 
@@ -662,6 +697,8 @@ private struct TaskRow: View {
                 "Running"
             case .attention:
                 "Needs attention"
+            case .completed:
+                "Completed"
             case .idle:
                 "Idle"
             }
@@ -679,6 +716,8 @@ private struct TaskRow: View {
             self.marker = .attention
         } else if task.status.isRunningKind {
             self.marker = .running
+        } else if task.status == .completed {
+            self.marker = .completed
         } else {
             self.marker = .idle
         }
@@ -718,9 +757,10 @@ private struct TaskRow: View {
     }
 
     /// The marker glyph: "!" is the only red on a calm screen (a row
-    /// needs the user); "▶" and "·" stay neutral secondary. Hidden from
-    /// VoiceOver: the glyph's character name adds noise — the row's
-    /// accessibility label carries the state instead.
+    /// needs the user); "▶", the completed check mark and "·" stay
+    /// neutral secondary. Hidden from VoiceOver: the glyph's character
+    /// name adds noise — the row's accessibility label carries the
+    /// state instead.
     private var markerText: some View {
         Group {
             switch marker {
@@ -732,6 +772,9 @@ private struct TaskRow: View {
                 Text("!")
                     .foregroundStyle(Color.red)
                     .font(.body.weight(.bold))
+            case .completed:
+                Text("✓")
+                    .foregroundStyle(.secondary)
             case .idle:
                 Text("·")
                     .foregroundStyle(.secondary)

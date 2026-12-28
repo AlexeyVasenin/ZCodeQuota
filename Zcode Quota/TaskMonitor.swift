@@ -24,6 +24,23 @@ import Observation
 /// shorter than that do not false-positive. The flag clears on any new
 /// activity or turn end.
 ///
+/// The fast attention lane catches the real permission/question waits
+/// that resolve in seconds: a `model.request.completed` or
+/// `tool.call.completed` inside an open turn anchors a blocked-on-user
+/// candidate, and silence past `blockedOnUserThreshold` means a human
+/// is being waited on (auto-approved tools start within milliseconds
+/// of model completion, and the next model iteration within
+/// milliseconds of tool completion, so a gap that long is a wait, not
+/// work) — the session surfaces as needs-attention. The tool-completion
+/// anchor is what covers sequentially queued permission dialogs (the
+/// host shows a response's multiple tool dialogs one after another,
+/// with no model event between them). The next tool call, permission
+/// resolution, another heartbeat, or a turn end clears the anchor; a
+/// long SECOND parallel tool after a first completion can briefly
+/// re-flag for one threshold window — the same accepted trade-off
+/// class as the harness-lag flash. The multi-minute stall lane stays
+/// for dead CLIs, and both lanes land on the same attention status.
+///
 /// Only WORK events are folded: turn boundaries set turn state, and
 /// heartbeat events (`turn.phase.started`/`turn.phase.completed`,
 /// `model.request.started`/`model.request.completed`, any
@@ -48,9 +65,15 @@ import Observation
 /// appears as a running task — its DB row is stale and its own turn
 /// silent while the subagents work (its Task call is in flight) — is
 /// never stall-flagged meanwhile, and reports "+N subagents" in its menu
-/// row. A parent that lost its state entirely (an app restart mid-run:
-/// its own events predate the startup tail) is synthesized from the
-/// child attribution alone.
+/// row. The one exception is attention: a subagent blocked on a user
+/// decision (its own fast-lane anchor aging past
+/// `blockedOnUserThreshold`) hands needs_attention to the attributed
+/// parent — the subagent itself is never rendered, so the parent carries
+/// the wait (see `attentionSubagentParents`); resolving the subagent's
+/// dialog clears its anchor and the parent returns to running. A parent
+/// that lost its state entirely (an app restart mid-run: its own events
+/// predate the startup tail) is synthesized from the child attribution
+/// alone.
 ///
 /// Events are dated by their own `timestamp` (the verified real CLI
 /// format: an ISO-8601 UTC string; the legacy `ts` ms epoch is still
@@ -69,6 +92,19 @@ final class TaskMonitor {
     struct SessionState: Equatable {
         var lastActivity: Date
         var turnActive: Bool
+        /// The fast attention lane's anchor: the date of the newest
+        /// `model.request.completed` or `tool.call.completed` that arrived
+        /// while the turn was open, cleared by the next tool call,
+        /// permission resolution, any other heartbeat, or a turn end; nil
+        /// when the session is not a blocked-on-user candidate. When the
+        /// anchor ages past `blockedOnUserThreshold` with the turn still
+        /// open, the session surfaces as needs-attention — the
+        /// tool-completion anchor is what covers sequentially queued
+        /// permission dialogs. For a subagent session the wait surfaces
+        /// on the attributed parent row instead (see
+        /// `attentionSubagentParents`). Defaults to nil so existing
+        /// memberwise call sites keep compiling.
+        var turnBlockedCandidateAt: Date? = nil
         /// Immediate parent session id for subagent sessions, recorded from
         /// their events; nil for main sessions. Chains of nested subagents
         /// are resolved to the top-level ancestor at rollup time (see
@@ -94,6 +130,18 @@ final class TaskMonitor {
     /// not false-positive. The flag clears on any new activity or turn
     /// completion.
     static let stallThreshold: TimeInterval = 180
+    /// The fast attention lane: a `model.request.completed` or
+    /// `tool.call.completed` inside an open turn, with no tool call,
+    /// permission resolution, other heartbeat, or turn end for this long
+    /// afterwards, means a human is being waited on (permission dialog or
+    /// question). Auto-approved tools start within milliseconds of model
+    /// completion, and the next model iteration within milliseconds of
+    /// tool completion, so a silent gap of this size is a wait, not work;
+    /// a long second parallel tool after a first completion can briefly
+    /// re-flag for one window — same accepted trade-off class as the
+    /// harness-lag flash. The multi-minute stall lane stays for dead
+    /// CLIs — both lanes land on the same attention status.
+    static let blockedOnUserThreshold: TimeInterval = 20
     /// A turn silent longer than this is assumed dead (crashed CLI): it
     /// decays to inactive instead of latching "stalled" until app restart.
     /// A resumed session simply logs a new `turn.started`.
@@ -174,7 +222,11 @@ final class TaskMonitor {
     }
 
     /// Tasks blocked waiting for the user: sqlite needs_attention rows plus
-    /// stalled log sessions (so the list shows which session awaits).
+    /// stalled log sessions plus fast-lane blocked-on-user sessions (a
+    /// permission/question wait past `blockedOnUserThreshold` — a
+    /// session's own wait or an attributed subagent's wait, resolved to
+    /// the top-level ancestor) — one definition, so the list, the
+    /// grouping, and the label's "!" agree.
     var needsAttentionTasks: [ZcodeTask] {
         let stalled = stalledTaskIDs
         return tasks.filter { $0.status.requiresAttention || stalled.contains($0.id) }
@@ -294,6 +346,16 @@ final class TaskMonitor {
     /// unknown — are ignored outright: they never create state and never
     /// refresh liveness, so background noise cannot make a session look
     /// active.
+    /// The fast attention lane rides the same fold: a
+    /// `model.request.completed` or `tool.call.completed` inside an
+    /// open turn anchors a blocked-on-user candidate at the event's
+    /// date — the tool-completion anchor covers sequentially queued
+    /// permission dialogs (no model event lands between them); the
+    /// anchor clears on the next `tool.call.started`, any other
+    /// heartbeat (a phase, a response, a request start, a permission
+    /// resolution), or a turn end — and `status(for:fallback:now:)`
+    /// ages the anchor into the needs-attention reading at
+    /// `blockedOnUserThreshold`.
     /// Subagent events additionally record their `parentSessionId` into
     /// the session's state (main sessions never carry one; a subagent
     /// event without it keeps the previously recorded value). Each event
@@ -311,6 +373,10 @@ final class TaskMonitor {
                     ?? SessionState(lastActivity: event.date, turnActive: false)
                 state.turnActive = true
                 state.lastActivity = event.date
+                // A new turn disproves any wait anchored in the previous
+                // one (unreachable in the normal order — turn ends clear
+                // the anchor first — but guards a missed turn-end event).
+                state.turnBlockedCandidateAt = nil
                 recordParent(event, into: &state)
                 sessions[event.sessionId] = state
             case "turn.completed", "turn.failed":
@@ -318,8 +384,31 @@ final class TaskMonitor {
                     ?? SessionState(lastActivity: event.date, turnActive: false)
                 state.turnActive = false
                 state.lastActivity = event.date
+                // The turn ended; whatever it was waiting on is moot.
+                state.turnBlockedCandidateAt = nil
                 recordParent(event, into: &state)
                 sessions[event.sessionId] = state
+            case "tool.call.started":
+                // A tool actually runs — the wait, if any, is over. Not a
+                // heartbeat: no lastActivity refresh, no state creation,
+                // only the anchor clears.
+                if var state = sessions[event.sessionId] {
+                    state.turnBlockedCandidateAt = nil
+                    sessions[event.sessionId] = state
+                }
+            case "tool.call.completed":
+                // The tool finished — the next event is either the next
+                // model iteration (starts within milliseconds and clears
+                // this anchor as a heartbeat) or the NEXT queued permission
+                // dialog (no model event in between — this anchor is what
+                // covers sequential dialogs). Not a heartbeat: no
+                // lastActivity refresh, no state creation.
+                if var state = sessions[event.sessionId] {
+                    if state.turnActive {
+                        state.turnBlockedCandidateAt = event.date
+                    }
+                    sessions[event.sessionId] = state
+                }
             default:
                 guard isHeartbeat(event.event) else {
                     continue // background noise: never creates or refreshes state
@@ -340,6 +429,16 @@ final class TaskMonitor {
                         continue
                     }
                     state.lastActivity = event.date
+                    // Fast attention lane: the model request COMPLETING is
+                    // the wait signature — auto-approved tools begin
+                    // milliseconds later, so silence past the anchor means
+                    // a human is being waited on. Any other heartbeat is
+                    // ongoing work and disproves the wait.
+                    if event.event == "model.request.completed" {
+                        state.turnBlockedCandidateAt = event.date
+                    } else {
+                        state.turnBlockedCandidateAt = nil
+                    }
                     recordParent(event, into: &state)
                     sessions[event.sessionId] = state
                 } else {
@@ -428,6 +527,30 @@ final class TaskMonitor {
         return byParent
     }
 
+    /// Parents (top-level ancestors) whose attributed subagent waits on a
+    /// user decision: the fast attention lane fired on the subagent's
+    /// OWN state (`status(for:fallback:now:)` — the anchor aged past
+    /// `blockedOnUserThreshold`, typically a permission dialog), and
+    /// since subagent sessions are never rendered, the wait surfaces on
+    /// the parent row instead. Resolves the same `parentSessionId`
+    /// chain as `subagentActivity(sessions:)` to the top-level
+    /// ancestor; any one blocked subagent suffices. Pure function of
+    /// the sessions table; resolving the subagent's dialog clears its
+    /// anchor and drops the parent from the set. Subagent stall-silence
+    /// stays excluded — subagents routinely run long silent tool
+    /// calls, so only the blocked-on-user anchor inherits, not silence.
+    static func attentionSubagentParents(sessions: [String: SessionState], now: Date) -> Set<String> {
+        var parents: Set<String> = []
+        for (id, state) in sessions where id.hasPrefix(subagentIDPrefix) {
+            guard status(for: state, fallback: .unknown, now: now) == .needsAttention,
+                  let root = rootParent(of: id, in: sessions) else {
+                continue
+            }
+            parents.insert(root)
+        }
+        return parents
+    }
+
     /// The top-level ancestor of a subagent session: follows
     /// `parentSessionId` links while the current id is itself
     /// subagent-prefixed AND has state, guarding against cycles with a
@@ -455,12 +578,18 @@ final class TaskMonitor {
     /// (they count toward `activeWorkCount`) but never listed — their work
     /// is attributed to the parent instead (see
     /// `subagentActivity(sessions:)`): a parent with active subagents reads
-    /// as running with its age lifted to the newest subagent event, and a
-    /// parent missing from BOTH sources (an app restart mid-run: no row,
-    /// no log state — the child events alone identify it) is synthesized
-    /// from the attribution. Result is newest-first by updatedAt.
+    /// as running with its age lifted to the newest subagent event, a
+    /// subagent's own blocked-on-user wait reads on the attributed parent
+    /// as needs_attention (`attentionSubagentParents`), and a parent
+    /// missing from BOTH sources (an app restart mid-run: no row, no log
+    /// state — the child events alone identify it) is synthesized from
+    /// the attribution. Result is newest-first by updatedAt.
     static func merged(rows: [ZcodeTask], sessions: [String: SessionState], now: Date) -> [ZcodeTask] {
         let activity = subagentActivity(sessions: sessions)
+        // Attributed parents whose subagent waits on a user decision —
+        // the wait surfaces on the parent row (see
+        // `attentionSubagentParents`).
+        let attentionParents = attentionSubagentParents(sessions: sessions, now: now)
         var result: [ZcodeTask] = []
         // Ids already emitted by the earlier passes; the third pass skips
         // them so an attributed parent is never duplicated.
@@ -471,7 +600,7 @@ final class TaskMonitor {
                 row.status = status(for: state, fallback: row.status, now: now)
             }
             if let subagents = activity[row.id] {
-                row = withSubagents(row, subagents)
+                row = withSubagents(row, subagents, attention: attentionParents.contains(row.id))
             }
             result.append(row)
         }
@@ -488,17 +617,18 @@ final class TaskMonitor {
                 updatedAt: state.lastActivity
             )
             if let subagents = activity[id] {
-                synthetic = withSubagents(synthetic, subagents)
+                synthetic = withSubagents(synthetic, subagents, attention: attentionParents.contains(id))
             }
             result.append(synthetic)
         }
         for (parentID, subagents) in activity where !seen.contains(parentID) {
             // The parent lost its state entirely and has no DB row —
-            // synthesize a running task from the child attribution alone.
+            // synthesize a running task from the child attribution alone
+            // (needs_attention when a blocked subagent hands the wait up).
             result.append(ZcodeTask(
                 id: parentID,
                 title: "Session \(parentID.suffix(8))",
-                status: .running,
+                status: attentionParents.contains(parentID) ? .needsAttention : .running,
                 workspacePath: "",
                 updatedAt: subagents.lastActivity
             ))
@@ -510,22 +640,27 @@ final class TaskMonitor {
     /// parent's subagents run, its DB row is stale (the CLI leaves its
     /// status/updated_at untouched) and its own turn is silent (its Task
     /// call is in flight), so active subagents force the running
-    /// indication — a genuine needs_attention still wins — and refresh
-    /// the row's age to the newest subagent event.
-    private static func withSubagents(_ task: ZcodeTask, _ subagents: SubagentActivity) -> ZcodeTask {
+    /// indication — a genuine needs_attention still wins, and so does a
+    /// subagent's own blocked-on-user wait (attention: the subagent is
+    /// never rendered, the parent carries it) — and refresh the row's
+    /// age to the newest subagent event.
+    private static func withSubagents(_ task: ZcodeTask, _ subagents: SubagentActivity, attention: Bool) -> ZcodeTask {
         ZcodeTask(
             id: task.id,
             title: task.title,
-            status: task.status == .needsAttention ? .needsAttention : .running,
+            status: (task.status == .needsAttention || attention) ? .needsAttention : .running,
             workspacePath: task.workspacePath,
             updatedAt: max(task.updatedAt, subagents.lastActivity)
         )
     }
 
-    /// Status for a session: sqlite needs_attention overrides everything; a
-    /// session with an open turn is running; otherwise the fallback (DB)
-    /// status stands — a completed turn goes idle immediately. (`now` is
-    /// currently unused; kept for API stability of the pure seam.)
+    /// Status for a session: sqlite needs_attention overrides everything;
+    /// the fast attention lane comes next — an open turn whose
+    /// blocked-on-user anchor has aged past `blockedOnUserThreshold`
+    /// surfaces as needs-attention (a permission dialog or question,
+    /// the same status the stall lane and the needs_attention row land
+    /// on); an open turn is otherwise running; otherwise the fallback
+    /// (DB) status stands — a completed turn goes idle immediately.
     static func status(
         for state: SessionState,
         fallback: ZcodeTask.TaskStatus,
@@ -534,9 +669,40 @@ final class TaskMonitor {
         if fallback == .needsAttention {
             return .needsAttention
         }
+        if let blockedSince = state.turnBlockedCandidateAt,
+           state.turnActive,
+           now.timeIntervalSince(blockedSince) >= blockedOnUserThreshold {
+            return .needsAttention
+        }
         if state.turnActive {
             return .running
         }
         return fallback
+    }
+
+    /// Splits capped active tasks into status groups using the SAME
+    /// precedence as TaskRow's marker and `needsAttentionTasks` — a
+    /// stalled session is attention, not running — so the grouping, the
+    /// row marker, and the menu bar "!" share one definition of
+    /// "needs attention": needs_attention status OR a stalled session
+    /// OR a session blocked on a user decision — own wait or an
+    /// attributed subagent's wait, resolved to the top-level ancestor
+    /// (both land via the derived needs_attention status). Pure;
+    /// preserves order; the two groups are mutually exclusive and
+    /// exhaustive over `active`.
+    nonisolated static func activeStatusGroups(
+        _ active: [ZcodeTask],
+        stalled: Set<String>
+    ) -> (running: [ZcodeTask], attention: [ZcodeTask]) {
+        var running: [ZcodeTask] = []
+        var attention: [ZcodeTask] = []
+        for task in active {
+            if task.status.requiresAttention || stalled.contains(task.id) {
+                attention.append(task)
+            } else {
+                running.append(task)
+            }
+        }
+        return (running: running, attention: attention)
     }
 }
