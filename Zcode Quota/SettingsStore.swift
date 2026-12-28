@@ -2,6 +2,28 @@ import AppKit
 import Foundation
 import Observation
 
+/// How the menu bar label identifies the two quota windows: letter
+/// prefixes ("5h N% · W N%", the mono default) or the legacy colored
+/// dots ("● N%" pairs in the user's stored colors).
+enum MenuBarMarkerStyle: String, CaseIterable, Identifiable {
+    /// Letter prefixes — the mono default.
+    case letters
+    /// Colored dots in the user's stored colors (legacy identity).
+    case coloredDots
+
+    var id: String { rawValue }
+
+    /// Picker display name.
+    var displayName: String {
+        switch self {
+        case .letters:
+            "Letters"
+        case .coloredDots:
+            "Colored dots"
+        }
+    }
+}
+
 /// User-configurable app settings, persisted in `UserDefaults`.
 ///
 /// `launchAtLoginEnabled` is the exception: its truth lives in
@@ -18,6 +40,7 @@ final class SettingsStore {
     private static let showWeekKey = "showWeekInMenuBar"
     private static let showResetCountdownKey = "showResetCountdown"
     private static let showSessionCountKey = "showSessionCount"
+    private static let menuBarMarkerStyleKey = "menuBarMarkerStyle"
     private static let fiveHourDotHexKey = "fiveHourDotHex"
     private static let weekDotHexKey = "weekDotHex"
     private static let adaptivePollingEnabledKey = "adaptivePollingEnabled"
@@ -40,6 +63,7 @@ final class SettingsStore {
     private var _showWeekInMenuBar: Bool
     private var _showResetCountdown: Bool
     private var _showSessionCount: Bool
+    private var _menuBarMarkerStyle: MenuBarMarkerStyle
     private var _fiveHourDotHex: String
     private var _weekDotHex: String
     private var _launchAtLoginEnabled: Bool
@@ -68,6 +92,9 @@ final class SettingsStore {
         _showWeekInMenuBar = (defaults.object(forKey: Self.showWeekKey) as? Bool) ?? true
         _showResetCountdown = (defaults.object(forKey: Self.showResetCountdownKey) as? Bool) ?? true
         _showSessionCount = (defaults.object(forKey: Self.showSessionCountKey) as? Bool) ?? true
+        _menuBarMarkerStyle = MenuBarMarkerStyle(
+            rawValue: defaults.string(forKey: Self.menuBarMarkerStyleKey) ?? ""
+        ) ?? .letters
         _fiveHourDotHex = Self.validHex(defaults.string(forKey: Self.fiveHourDotHexKey) ?? "")
             ?? Self.defaultFiveHourDotHex
         _weekDotHex = Self.validHex(defaults.string(forKey: Self.weekDotHexKey) ?? "")
@@ -160,6 +187,16 @@ final class SettingsStore {
         set {
             _showSessionCount = newValue
             defaults.set(newValue, forKey: Self.showSessionCountKey)
+        }
+    }
+
+    /// Which quota-marker style the menu bar label uses; letters is the
+    /// mono default, colored dots the opt-in legacy identity.
+    var menuBarMarkerStyle: MenuBarMarkerStyle {
+        get { _menuBarMarkerStyle }
+        set {
+            _menuBarMarkerStyle = newValue
+            defaults.set(newValue.rawValue, forKey: Self.menuBarMarkerStyleKey)
         }
     }
 

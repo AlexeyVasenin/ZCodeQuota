@@ -4,9 +4,12 @@ import SwiftUI
 
 /// The menu bar label: the remaining percentage of the 5-hour window once a
 /// snapshot exists, and a neutral placeholder before the first successful
-/// fetch. Under 10 percent remaining the label turns red. Trailing glyphs
-/// flag active ZCode tasks (▶ running, optionally prefixed by the
-/// active-session count, ! needs attention).
+/// fetch. Under 10 percent remaining the percent turns red, in both marker
+/// styles. Trailing segments flag active ZCode tasks (▸ with the
+/// active-session count, ! needs attention). Quota markers follow
+/// `menuBarMarkerStyle`: letter prefixes ("5h N% · W N%", the mono
+/// default) or the opt-in colored dots ("● N%" pairs) in the stored
+/// colors.
 struct QuotaMenuBarLabel: View {
     let model: QuotaViewModel
     let settings: SettingsStore?
@@ -26,6 +29,7 @@ struct QuotaMenuBarLabel: View {
                 now: model.now,
                 showWeek: showWeek,
                 showResetCountdown: showResetCountdown,
+                markerStyle: settings?.menuBarMarkerStyle ?? .letters,
                 fiveHourDotColor: settings.flatMap { SettingsStore.color(fromHex: $0.fiveHourDotHex) } ?? .systemBlue,
                 weekDotColor: settings.flatMap { SettingsStore.color(fromHex: $0.weekDotHex) } ?? .systemGreen,
                 sessionCount: workCount,
@@ -35,6 +39,8 @@ struct QuotaMenuBarLabel: View {
             .accessibilityLabel(accessibilityText(
                 for: snapshot,
                 showWeek: showWeek,
+                showResetCountdown: showResetCountdown,
+                now: model.now,
                 activeWorkCount: workCount,
                 needsAttention: needsAttention
             ))
@@ -48,10 +54,12 @@ struct QuotaMenuBarLabel: View {
     private func accessibilityText(
         for snapshot: QuotaSnapshot,
         showWeek: Bool,
+        showResetCountdown: Bool,
+        now: Date,
         activeWorkCount: Int,
         needsAttention: Bool
     ) -> String {
-        var text = "ZCode quota: 5 hour window \(snapshot.percentRemaining) percent remaining"
+        var text = "Zcode quota: 5 hour window \(snapshot.percentRemaining) percent remaining"
         if showWeek, let week = snapshot.week {
             text += "; week \(week.percentRemaining) percent remaining"
         }
@@ -61,6 +69,23 @@ struct QuotaMenuBarLabel: View {
         if needsAttention {
             text += "; ZCode needs your attention"
         }
+        if showResetCountdown,
+           let resetAt = snapshot.fiveHour.nextResetAt,
+           resetAt > now {
+            let totalMinutes = Int(resetAt.timeIntervalSince(now) / 60)
+            let hours = totalMinutes / 60
+            let minutes = totalMinutes % 60
+            var parts: [String] = []
+            if hours > 0 {
+                parts.append("\(hours) hour\(hours == 1 ? "" : "s")")
+            }
+            if minutes > 0 || hours == 0 {
+                parts.append("\(minutes) minute\(minutes == 1 ? "" : "s")")
+            }
+            if !parts.isEmpty {
+                text += "; " + parts.joined(separator: " ") + " to reset"
+            }
+        }
         return text
     }
 
@@ -68,20 +93,22 @@ struct QuotaMenuBarLabel: View {
     /// visual middle of the percent text (they otherwise sit on the baseline).
     private static let dotBaselineOffset: CGFloat = 1.5
 
-    // Task glyphs are larger than the ● dots; their baseline lift is tuned
-    // separately so their centers align with the text's visual middle.
+    // Task glyphs have different optical sizes than the surrounding text;
+    // their fonts and baseline lift are tuned so their centers align with
+    // the text's visual middle.
     private static let runBaselineOffset: CGFloat = 0.5      // ▶ (11pt)
     private static let bangBaselineOffset: CGFloat = 0.5     // ! (12pt bold)
 
     /// The whole label as one non-template image: the `.menu` status item
-    /// flattens Text colors to its own template tint (dots/text would render
-    /// white), while an explicitly non-template NSImage keeps its colors and
-    /// sizes the item correctly.
+    /// flattens Text colors to its own template tint (colored text/glyphs
+    /// would render white), while an explicitly non-template NSImage keeps
+    /// its colors and sizes the item correctly.
     private static func statusImage(
         for snapshot: QuotaSnapshot,
         now: Date,
         showWeek: Bool,
         showResetCountdown: Bool,
+        markerStyle: MenuBarMarkerStyle,
         fiveHourDotColor: NSColor,
         weekDotColor: NSColor,
         sessionCount: Int,
@@ -97,29 +124,63 @@ struct QuotaMenuBarLabel: View {
         // Menu bar text font with tabular (monospaced) digits; size 0 = default.
         let textFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
+        // Segment assembly, joined by " · " separators; empty segments leave
+        // no orphans. Letters mode (the mono default) reads
+        // "5h 77% · W 44% · ▸2 · ⏱ 2:14"; colored-dots mode swaps the
+        // letter prefixes for "●" dots in the stored colors.
         let fiveHourColor: NSColor = snapshot.remainingFraction < 0.1 ? .red : .labelColor
-        let result = NSMutableAttributedString()
-        result.append(NSAttributedString(string: "●", attributes: [.font: dotFont, .foregroundColor: fiveHourDotColor, .baselineOffset: dotBaselineOffset]))
-        result.append(NSAttributedString(string: " \(snapshot.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: fiveHourColor]))
-        if showWeek, let week = snapshot.week {
-            result.append(NSAttributedString(string: "  ●", attributes: [.font: dotFont, .foregroundColor: weekDotColor, .baselineOffset: dotBaselineOffset]))
-            result.append(NSAttributedString(string: " \(week.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]))
+        var segments: [[NSAttributedString]] = []
+        switch markerStyle {
+        case .letters:
+            segments.append([
+                NSAttributedString(string: "5h ", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]),
+                NSAttributedString(string: "\(snapshot.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: fiveHourColor])
+            ])
+            if showWeek, let week = snapshot.week {
+                segments.append([
+                    NSAttributedString(string: "W ", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]),
+                    NSAttributedString(string: "\(week.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor])
+                ])
+            }
+        case .coloredDots:
+            segments.append([
+                NSAttributedString(string: "●", attributes: [.font: dotFont, .foregroundColor: fiveHourDotColor, .baselineOffset: dotBaselineOffset]),
+                NSAttributedString(string: " \(snapshot.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: fiveHourColor])
+            ])
+            if showWeek, let week = snapshot.week {
+                segments.append([
+                    NSAttributedString(string: "●", attributes: [.font: dotFont, .foregroundColor: weekDotColor, .baselineOffset: dotBaselineOffset]),
+                    NSAttributedString(string: " \(week.percentRemaining)%", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor])
+                ])
+            }
+        }
+        if sessionCount > 0 {
+            // Work segment: the ▸ glyph leads, the count follows with no
+            // inner space (e.g. "▸2"); hiding the count keeps the glyph.
+            var workSegment = [NSAttributedString(string: "▸", attributes: [.font: runGlyphFont, .foregroundColor: NSColor.labelColor, .baselineOffset: runBaselineOffset])]
+            if showSessionCount {
+                workSegment.append(NSAttributedString(string: "\(sessionCount)", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]))
+            }
+            segments.append(workSegment)
+        }
+        if hasNeedsAttentionTasks {
+            segments.append([NSAttributedString(string: "!", attributes: [.font: bangFont, .foregroundColor: NSColor.systemRed, .baselineOffset: bangBaselineOffset])])
         }
         if showResetCountdown,
            let resetAt = snapshot.fiveHour.nextResetAt,
            let countdown = QuotaFormat.countdownShort(from: now, to: resetAt) {
-            result.append(NSAttributedString(string: "  ⏱ \(countdown)", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]))
+            segments.append([NSAttributedString(string: "⏱ \(countdown)", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor])])
         }
-        if sessionCount > 0 {
-            // Active-session count (e.g. " 2") leads the ▶ glyph; sized like
-            // the percentage text, colored to pair with ▶.
-            if showSessionCount {
-                result.append(NSAttributedString(string: " \(sessionCount)", attributes: [.font: textFont, .foregroundColor: NSColor.systemIndigo]))
+
+        let separator = NSAttributedString(string: " · ", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor])
+        let result = NSMutableAttributedString()
+        for (index, segment) in segments.enumerated() {
+            if index > 0 {
+                result.append(separator)
             }
-            result.append(NSAttributedString(string: "  ▶", attributes: [.font: runGlyphFont, .foregroundColor: NSColor.systemIndigo, .baselineOffset: runBaselineOffset]))
-        }
-        if hasNeedsAttentionTasks {
-            result.append(NSAttributedString(string: "  !", attributes: [.font: bangFont, .foregroundColor: NSColor.systemOrange, .baselineOffset: bangBaselineOffset]))
+            for chunk in segment {
+                result.append(chunk)
+            }
         }
 
         let size = result.size()
@@ -135,10 +196,11 @@ struct QuotaMenuBarLabel: View {
 /// The popover content. `MenuBarExtra`'s `.window` style hosts this as a
 /// real window anchored to the status item (key window while open,
 /// dismissed by outside clicks), so the quota headline, the task rows,
-/// and the actions are ordinary styled views: colored dots and markers,
-/// bright inert task rows, real buttons — none of which the old `.menu`
-/// style could express (its plain Text rows rendered as disabled gray
-/// items).
+/// and the actions are ordinary styled views: mono metrics where red
+/// appears only as problem signals (low quota, fetch failure, waiting
+/// tasks), bright inert task rows, real ghost buttons — none of which
+/// the old `.menu` style could express (its plain Text rows rendered as
+/// disabled gray items).
 struct QuotaMenuContent: View {
     private static let log = Logger(subsystem: "dev.zcode-quota", category: "tasks")
 
@@ -148,8 +210,8 @@ struct QuotaMenuContent: View {
     private static let zcodeBundleID = "dev.zcode.app"
 
     let model: QuotaViewModel
-    /// Live settings: the dot colors and the week/countdown lines. Nil
-    /// keeps the defaults (system blue/green dots, both lines shown).
+    /// Live settings: the week line's visibility. Nil keeps the default
+    /// (shown).
     let settings: SettingsStore?
     let taskMonitor: TaskMonitor?
     @Environment(\.openSettings) private var openSettings
@@ -229,19 +291,10 @@ struct QuotaMenuContent: View {
         }
     }
 
-    /// The 5-hour dot color, resolved exactly like the header's dots
-    /// (settings hex, system blue fallback): the footer's prominent
-    /// Open button carries it as its accent.
-    private var fiveHourDotColor: Color {
-        Color(nsColor: settings.flatMap { SettingsStore.color(fromHex: $0.fiveHourDotHex) } ?? .systemBlue)
-    }
-
-    /// The footer: four equal-width actions in one row. Open leads as
-    /// the primary action, prominent and tinted with the 5-hour dot
-    /// color — the quota accent carried through; Refresh, Settings and
-    /// Quit are quiet bordered peers (Quit is a utility escape hatch,
-    /// not an emergency, so it stays neutral gray). Each Label carries
-    /// the infinite frame, not the Button: capsule chrome follows its
+    /// The footer: four equal-width actions in one row — uniform small
+    /// bordered peers, no accent (the only red anywhere is a signal:
+    /// the low-quota percent or a task's "!"). Each Label carries the
+    /// infinite frame, not the Button: capsule chrome follows its
     /// content's width, so only a label-level frame stretches the
     /// capsule edge-to-edge — a Button-level frame would widen just the
     /// hit area and center the capsule inside it.
@@ -255,9 +308,8 @@ struct QuotaMenuContent: View {
                     .minimumScaleFactor(0.9)
                     .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .controlSize(.small)
-            .tint(fiveHourDotColor)
 
             Button {
                 Task { await model.refresh() }
@@ -276,7 +328,7 @@ struct QuotaMenuContent: View {
                 NSApp.activate(ignoringOtherApps: true)
                 openSettings()
             } label: {
-                Label("Settings…", systemImage: "gearshape")
+                Label("Settings", systemImage: "gearshape")
                     .lineLimit(1)
                     .minimumScaleFactor(0.9)
                     .frame(maxWidth: .infinity)
@@ -332,19 +384,23 @@ struct QuotaMenuContent: View {
 
 /// The quota block at the top of the popover: two parallel metric rows —
 /// "5h N% remaining" and, when present and allowed, "Week N% remaining" —
-/// both carrying an explicit window label at the same title3 size with
-/// the same 8pt dot, each with its reset moment trailing on the same
-/// row (time-only for the 5-hour window, which falls later today; date
-/// plus time for the weekly one, which ends days away), and each over a
-/// thin usage bar tinted with its dot color (the 5-hour bar goes red in
-/// the under-10-percent zone, mirroring its percent). A hairline ends
+/// both carrying an explicit window label at the same title3 size, each
+/// with its reset moment trailing on the same row (time-only for the
+/// 5-hour window, which falls later today; date plus time for the
+/// weekly one, which ends days away), and each over a thin usage bar:
+/// mono-neutral in the default letters mode; in the legacy colored-dots
+/// mode the bars take the stored dot colors, with the 5-hour bar going
+/// red under 10 percent like the pre-mono label (the rows themselves
+/// stay text-only mono in both modes). The block's other colors are
+/// signals: the 5-hour percent's red in the under-10-percent zone, and
+/// the fetch failure's red line among the details. A hairline ends
 /// the metrics, separating them from the metadata cluster below — the
 /// detail captions (level, freshness, fetch failure). No countdown is
-/// stated in the popover — the live ⏱ belongs to the menu bar label, gated by
+/// stated in the popover — the live countdown belongs to the menu bar label, gated by
 /// `showResetCountdown` there. Renders the pre-snapshot states — the
 /// fetch error, or loading/no-data — until the first snapshot lands.
-/// The week-line flag and the dot colors come from the same settings as
-/// the menu bar label.
+/// The week-line flag comes from the same settings as the menu bar
+/// label.
 private struct QuotaHeader: View {
     let model: QuotaViewModel
     let settings: SettingsStore?
@@ -394,18 +450,14 @@ private struct QuotaHeader: View {
 
     // MARK: - Rows
 
-    /// The 5-hour row: dot (center alignment keeps it on the metric's
-    /// optical middle), "5h N% remaining" (red under 10 percent, like
-    /// the menu bar label), and its reset moment — time-only, since it
-    /// falls later today — trailing right in body-size secondary, the
-    /// same single-segment shape as the week row. No countdown here: the
-    /// live ⏱ is the menu bar label's, gated by `showResetCountdown`
-    /// there.
+    /// The 5-hour row: "5h N% remaining" (red under 10 percent — the
+    /// popover's only color, like the menu bar label), and its reset
+    /// moment — time-only, since it falls later today — trailing right
+    /// in body-size secondary, the same single-segment shape as the
+    /// week row. No countdown here: the live countdown is the menu bar
+    /// label's, gated by `showResetCountdown` there.
     private func headlineRow(_ snapshot: QuotaSnapshot) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            Circle()
-                .fill(fiveHourDotColor)
-                .frame(width: 8, height: 8)
             Text("5h \(snapshot.percentRemaining)% remaining")
                 .font(.system(.title3, design: .rounded).weight(.semibold))
                 .monospacedDigit()
@@ -421,28 +473,25 @@ private struct QuotaHeader: View {
     }
 
     /// The 5-hour metric block: its row plus the thin usage bar hugging
-    /// it from below (bar tint mirrors the percent's red zone).
+    /// it from below. The row stays text-only mono in both marker
+    /// styles; the bar's tint follows the style, with the red-under-10
+    /// bar tint appearing only in colored-dots mode (in letters mode
+    /// the percent alone carries the red signal).
     private func fiveHourSection(_ snapshot: QuotaSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             headlineRow(snapshot)
-            quotaBar(
-                value: snapshot.remainingFraction,
-                tint: snapshot.remainingFraction < 0.1 ? .red : fiveHourDotColor
-            )
+            quotaBar(value: snapshot.remainingFraction, tint: fiveHourBarTint(snapshot))
         }
     }
 
     /// The weekly window row: the same shape and sizes as the 5-hour row
-    /// (8pt dot, title3 metric), with its reset moment — date plus
-    /// time, since the window ends days away — trailing right in
-    /// body-size secondary. Honors `showWeekInMenuBar`, the same flag
-    /// the menu bar label uses.
+    /// (title3 metric), with its reset moment — date plus time, since
+    /// the window ends days away — trailing right in body-size
+    /// secondary. Honors `showWeekInMenuBar`, the same flag the menu
+    /// bar label uses.
     @ViewBuilder
     private func weekLine(_ week: QuotaSnapshot.Window) -> some View {
         HStack(alignment: .center, spacing: 6) {
-            Circle()
-                .fill(weekDotColor)
-                .frame(width: 8, height: 8)
             Text("Week \(week.percentRemaining)% remaining")
                 .font(.system(.title3, design: .rounded).weight(.semibold))
                 .monospacedDigit()
@@ -458,17 +507,47 @@ private struct QuotaHeader: View {
     }
 
     /// The weekly metric block: its row plus its usage bar, shown under
-    /// the same `showWeekInMenuBar` gate as the row itself.
+    /// the same `showWeekInMenuBar` gate as the row itself. The row
+    /// stays text-only mono in both marker styles; the bar's tint
+    /// follows the style.
     private func weekSection(_ week: QuotaSnapshot.Window) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             weekLine(week)
-            quotaBar(value: weekRemainingFraction(week), tint: weekDotColor)
+            quotaBar(value: weekRemainingFraction(week), tint: weekBarTint)
+        }
+    }
+
+    /// The 5-hour bar tint: mono neutral in letters mode; in
+    /// colored-dots mode the stored dot color, going red under 10
+    /// percent like the pre-mono legacy label.
+    private func fiveHourBarTint(_ snapshot: QuotaSnapshot) -> Color {
+        switch markerStyle {
+        case .letters:
+            Color.primary.opacity(0.55)
+        case .coloredDots:
+            snapshot.remainingFraction < 0.1 ? .red : fiveHourDotColor
+        }
+    }
+
+    /// The weekly bar tint: mono neutral in letters mode, the stored
+    /// dot color in colored-dots mode.
+    private var weekBarTint: Color {
+        switch markerStyle {
+        case .letters:
+            Color.primary.opacity(0.55)
+        case .coloredDots:
+            weekDotColor
         }
     }
 
     /// The thin usage bar under a metric row: a native linear progress
-    /// view at its natural height, full content width, tinted with the
-    /// row's dot color. No height frame, on purpose: a constrained
+    /// view at its natural height, full content width. The CALLER
+    /// resolves the tint by marker style: letters mode passes the mono
+    /// neutral (primary at 55% opacity, white on dark, black on light —
+    /// neutral even in the low state, the percent's red speaks, the bar
+    /// doesn't shout); the legacy colored-dots mode passes the stored
+    /// dot color, with the 5-hour bar going red under 10 percent like
+    /// the pre-mono label. No height frame, on purpose: a constrained
     /// frame clips the layout but not the drawing — the original
     /// 4pt-frame bug. Natural height is not drawing height either: the
     /// control lays out ~20pt with the ~8pt drawing centered on ~6pt
@@ -521,14 +600,20 @@ private struct QuotaHeader: View {
         settings?.showWeekInMenuBar ?? true
     }
 
+    /// Which marker style the label (and the bars' tint) follows;
+    /// letters by default when no settings are injected.
+    private var markerStyle: MenuBarMarkerStyle {
+        settings?.menuBarMarkerStyle ?? .letters
+    }
+
     /// The 5-hour dot color: the settings hex when one parses, system
-    /// blue otherwise — the same resolution `QuotaMenuBarLabel` applies.
+    /// blue otherwise — the same resolution the menu bar label applies.
     private var fiveHourDotColor: Color {
         Color(nsColor: settings.flatMap { SettingsStore.color(fromHex: $0.fiveHourDotHex) } ?? .systemBlue)
     }
 
     /// The weekly dot color: the settings hex when one parses, system
-    /// green otherwise — the same resolution `QuotaMenuBarLabel` applies.
+    /// green otherwise — the same resolution the menu bar label applies.
     private var weekDotColor: Color {
         Color(nsColor: settings.flatMap { SettingsStore.color(fromHex: $0.weekDotHex) } ?? .systemGreen)
     }
@@ -563,9 +648,9 @@ private struct TaskRow: View {
     /// beats running) lives in exactly one place — the accessibility
     /// label's state word reuses the derived case.
     private enum Marker {
-        /// Running-kind work — "▶", indigo, semibold.
+        /// Running-kind work — "▶", secondary, semibold.
         case running
-        /// Needs the user (needs_attention or stalled) — "!", orange, bold.
+        /// Needs the user (needs_attention or stalled) — "!", red, bold.
         case attention
         /// Everything else — "·", secondary.
         case idle
@@ -632,19 +717,20 @@ private struct TaskRow: View {
         return "\(marker.stateWord), \(task.title)\(subagentSegment), \(ageSegment)"
     }
 
-    /// The marker glyph, colored to carry the row's state at a glance.
-    /// Hidden from VoiceOver: the glyph's character name adds noise — the
-    /// row's accessibility label carries the state instead.
+    /// The marker glyph: "!" is the only red on a calm screen (a row
+    /// needs the user); "▶" and "·" stay neutral secondary. Hidden from
+    /// VoiceOver: the glyph's character name adds noise — the row's
+    /// accessibility label carries the state instead.
     private var markerText: some View {
         Group {
             switch marker {
             case .running:
                 Text("▶")
-                    .foregroundStyle(.indigo)
+                    .foregroundStyle(Color.secondary)
                     .font(.body.weight(.semibold))
             case .attention:
                 Text("!")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(Color.red)
                     .font(.body.weight(.bold))
             case .idle:
                 Text("·")

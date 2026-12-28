@@ -84,8 +84,6 @@ struct SettingsStoreTests {
         #expect(store.showWeekInMenuBar == true)
         #expect(store.showResetCountdown == true)
         #expect(store.showSessionCount == true)
-        #expect(store.fiveHourDotHex == "#0A84FF")
-        #expect(store.weekDotHex == "#30D158")
     }
 
     @Test
@@ -131,6 +129,16 @@ struct SettingsStoreTests {
     }
 
     @Test
+    func validHexNormalizesHexInput() {
+        #expect(SettingsStore.validHex("#30D158") == "#30D158")
+        #expect(SettingsStore.validHex("30d158") == "#30D158")
+        #expect(SettingsStore.validHex("  #0a84ff ") == "#0A84FF")
+        #expect(SettingsStore.validHex("nope") == nil)
+        #expect(SettingsStore.validHex("#12345") == nil)
+        #expect(SettingsStore.validHex("#1234567") == nil)
+    }
+
+    @Test
     @MainActor
     func dotHexPersistsAndFallsBackToDefaults() {
         let name = "zcode-quota-tests-\(UUID().uuidString)"
@@ -139,36 +147,75 @@ struct SettingsStoreTests {
 
         let store = SettingsStore(defaults: suite)
 
-        store.fiveHourDotHex = "#123456"
-        #expect(store.fiveHourDotHex == "#123456")
-        store.weekDotHex = "30d158"
-        #expect(store.weekDotHex == "#30D158")
-
-        // Garbage falls back to the defaults.
-        store.fiveHourDotHex = "zzz"
+        // Unset keys fall back to the built-in defaults.
         #expect(store.fiveHourDotHex == "#0A84FF")
-        store.weekDotHex = "#1234"
         #expect(store.weekDotHex == "#30D158")
 
+        // Invalid hex falls back to the defaults too.
+        store.fiveHourDotHex = "nope"
+        #expect(store.fiveHourDotHex == "#0A84FF")
+        store.weekDotHex = "#12345"
+        #expect(store.weekDotHex == "#30D158")
+
+        // Valid values persist across store recreation.
+        store.fiveHourDotHex = "#FF3B30"
+        store.weekDotHex = "#FFCC00"
         let reloaded = SettingsStore(defaults: suite)
-        #expect(reloaded.fiveHourDotHex == "#0A84FF")
-        #expect(reloaded.weekDotHex == "#30D158")
+        #expect(reloaded.fiveHourDotHex == "#FF3B30")
+        #expect(reloaded.weekDotHex == "#FFCC00")
     }
 
     @Test
-    func hexColorHelpersRoundTrip() throws {
-        #expect(SettingsStore.validHex("#30D158") == "#30D158")
-        #expect(SettingsStore.validHex("30d158") == "#30D158")
-        #expect(SettingsStore.validHex("  #0a84ff ") == "#0A84FF")
-        #expect(SettingsStore.validHex("nope") == nil)
-        #expect(SettingsStore.validHex("#12345") == nil)
-        #expect(SettingsStore.validHex("#1234567") == nil)
+    @MainActor
+    func hexColorHelpersRoundTrip() {
+        let color = SettingsStore.color(fromHex: "#0A84FF")
+        #expect(color != nil)
+        if let color {
+            #expect(SettingsStore.hex(fromColor: color) == "#0A84FF")
+        }
 
-        let green = try #require(SettingsStore.color(fromHex: "#30D158"))
-        #expect(SettingsStore.hex(fromColor: green) == "#30D158")
-        let blue = try #require(SettingsStore.color(fromHex: "#0A84FF"))
-        #expect(SettingsStore.hex(fromColor: blue) == "#0A84FF")
-        #expect(SettingsStore.color(fromHex: "zzz") == nil)
+        // Helpers reject invalid hex and handle the "RRGGBB" shorthand.
+        #expect(SettingsStore.color(fromHex: "not-a-color") == nil)
+        #expect(SettingsStore.color(fromHex: "30d158") != nil)
+        if let green = SettingsStore.color(fromHex: "30d158") {
+            #expect(SettingsStore.hex(fromColor: green) == "#30D158")
+        }
+    }
+
+    @Test
+    @MainActor
+    func menuBarMarkerStyleDefaultsToLetters() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        let store = SettingsStore(defaults: suite)
+        #expect(store.menuBarMarkerStyle == .letters)
+    }
+
+    @Test
+    @MainActor
+    func menuBarMarkerStylePersistsAcrossInstances() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        let store = SettingsStore(defaults: suite)
+        store.menuBarMarkerStyle = .coloredDots
+
+        let reloaded = SettingsStore(defaults: suite)
+        #expect(reloaded.menuBarMarkerStyle == .coloredDots)
+    }
+
+    @Test
+    @MainActor
+    func menuBarMarkerStyleFallsBackToLettersOnUnknownRawValue() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        suite.set("bogus", forKey: "menuBarMarkerStyle")
+        #expect(SettingsStore(defaults: suite).menuBarMarkerStyle == .letters)
     }
 
     @Test

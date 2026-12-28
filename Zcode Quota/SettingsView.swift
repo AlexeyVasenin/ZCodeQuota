@@ -4,8 +4,8 @@ import SwiftUI
 /// polling, notifications, startup.
 ///
 /// Text fields edit local drafts and commit on submit/leave so partial input
-/// is never clamped mid-typing; the color pickers commit on change (the store
-/// setter just persists a hex string).
+/// is never clamped mid-typing; the color pickers (visible in colored-dots
+/// mode) commit on change (the store setter just persists a hex string).
 struct SettingsView: View {
     @Bindable var store: SettingsStore
     @State private var draft: String
@@ -34,21 +34,29 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
+                Picker("Quota markers", selection: $store.menuBarMarkerStyle) {
+                    ForEach(MenuBarMarkerStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+                .pickerStyle(.segmented)
                 Toggle("Show weekly quota", isOn: $store.showWeekInMenuBar)
                 Toggle("Show 5-hour reset countdown", isOn: $store.showResetCountdown)
                 Toggle("Show active session count", isOn: $store.showSessionCount)
-                ColorPicker("5-hour dot color", selection: $fiveHourColor)
-                    .onChange(of: fiveHourColor) { _, newValue in
-                        store.fiveHourDotHex = SettingsStore.hex(fromColor: NSColor(newValue))
-                    }
-                ColorPicker("Week dot color", selection: $weekColor)
-                    .onChange(of: weekColor) { _, newValue in
-                        store.weekDotHex = SettingsStore.hex(fromColor: NSColor(newValue))
-                    }
+                if store.menuBarMarkerStyle == .coloredDots {
+                    ColorPicker("5-hour dot color", selection: $fiveHourColor)
+                        .onChange(of: fiveHourColor) { _, newValue in
+                            store.fiveHourDotHex = SettingsStore.hex(fromColor: NSColor(newValue))
+                        }
+                    ColorPicker("Week dot color", selection: $weekColor)
+                        .onChange(of: weekColor) { _, newValue in
+                            store.weekDotHex = SettingsStore.hex(fromColor: NSColor(newValue))
+                        }
+                }
             } header: {
                 Text("Menu bar")
             } footer: {
-                Text("The counter next to ▶ shows running tasks plus active subagents; hiding it keeps the ▶ indicator itself visible.")
+                Text("The counter next to ▸ shows running tasks plus active subagents; hiding it keeps the ▸ indicator itself visible.")
             }
 
             Section {
