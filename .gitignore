@@ -1,4 +1,4 @@
-.build-dd*
+.build*
 DerivedData/
 xcuserdata/
 *.xcuserstate
