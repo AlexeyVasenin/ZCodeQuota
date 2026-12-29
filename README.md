@@ -26,9 +26,42 @@ xcodebuild -project "Zcode Quota.xcodeproj" -scheme "Zcode Quota" \
 
 Первая сборка подтянет Sparkle 2.11.1 через Swift Package Manager (удалённый пакет, версия зафиксирована точно; фиксация — в `Zcode Quota.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`).
 
-Тесты: `… test` (Swift Testing; сейчас 173 теста в 12 наборах).
+Тесты: `… test` (Swift Testing; сейчас 178 тестов в 12 наборах).
 
 Требуется Xcode 27+ (JSON-формат проекта), macOS arm64. Подпись ad-hoc: на другой машине macOS спросит «открыть в любом случае», Keychain запросит доступ заново.
+
+## Первый запуск
+
+Приложение подписано ad-hoc (без Developer ID), поэтому macOS блокирует его при первом запуске. Это нормально и делается один раз:
+
+1. При первом открытии macOS сообщит, что приложение не удалось проверить. Откройте **Системные настройки → Конфиденциальность и безопасность**, прокрутите список вниз до сообщения **«Файл "ZCode Quota.app" заблокирован для защиты Вашего Mac»** и нажмите кнопку **«Все равно разрешить»** (потребуется пароль администратора). После этого запустите приложение повторно.
+2. При запросе доступа к **связке ключей** (приложение хранит там учётные данные ZCode) выберите **«Разрешить всегда»** — иначе приложение будет спрашивать при каждом чтении.
+
+При последующих обновлениях (через Sparkle) эти шаги не повторяются: Gatekeeper не спрашивается, а Keychain может попросить «Разрешить» один раз на обновление — см. раздел «Публикация релизов и обновления».
+
+## Структура проекта
+
+```
+Zcode Quota/
+  Info.plist, Assets.xcassets/          (в корне синхронизованной папки)
+  App/            MyApp.swift
+  Quota/          QuotaService, QuotaParser, QuotaSnapshot, QuotaError,
+                  QuotaViewModel, QuotaFormat
+  Tasks/          TaskStore, TaskMonitor, CliLogWatcher
+  UI/             QuotaMenu, SettingsView
+  Settings/       SettingsStore, LaunchAtLogin
+  Notifications/  QuotaAlerts, NotificationPresenter
+  Credentials/    ZcodeCredentialStore
+
+Zcode QuotaTests/                        (зеркалит те же швы)
+  Quota/          QuotaFormatTests, QuotaParserTests, QuotaViewModelTests
+  Tasks/          ZcodeTaskStoreTests, CliLogWatcherTests
+  Settings/       SettingsStoreTests
+  Notifications/  QuotaAlertsTests
+  Credentials/    ZcodeCredentialStoreTests
+```
+
+Смысл папок: Quota — домен квоты; Tasks — индекс задач и CLI-лог; UI — поповер строки меню и форма настроек; Settings — персистентный стор и login item; Notifications — решения об алертах и показ через UNUserNotificationCenter; Credentials — keychain-хранилище. Оба корня — синхронизованные папки Xcode: перемещения файлов внутри них подхватываются автоматически, project-файл править не нужно.
 
 ## Источники данных (только чтение)
 
