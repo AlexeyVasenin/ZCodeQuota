@@ -87,8 +87,12 @@ ditto -c -k --keepParent "$APP" "$ZIP"
 LENGTH="$(stat -f %z "$ZIP")"
 
 echo "==> Подпись EdDSA (Keychain может спросить разрешение)"
-read -r ED_SIG SIG_LEN <<<"$("$SIGN_UPDATE" "$ZIP")"
-if [[ -z "$ED_SIG" || "$SIG_LEN" != "$LENGTH" ]]; then
+# sign_update печатает одну атрибутную строку:
+#   sparkle:edSignature="…" length="…"   — извлекаем значения из кавычек.
+SIG_OUT="$("$SIGN_UPDATE" "$ZIP")"
+ED_SIG="$(printf '%s\n' "$SIG_OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+SIG_LEN="$(printf '%s\n' "$SIG_OUT" | sed -n 's/.*[[:space:]]length="\([0-9]*\)".*/\1/p')"
+if [[ -z "$ED_SIG" || -z "$SIG_LEN" || "$SIG_LEN" != "$LENGTH" ]]; then
   die "sign_update вернул неожиданные данные; проверьте, что закрытый ключ лежит в login Keychain"
 fi
 
