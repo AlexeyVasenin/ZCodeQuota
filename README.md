@@ -39,7 +39,7 @@ xcodebuild -project "Zcode Quota.xcodeproj" -scheme "Zcode Quota" \
 
 ## Настройки
 
-Шесть секций: **Menu bar** (стиль маркеров Letters / Colored dots, показ недели, отсчёта, счётчика задач, цвета дотов), **Polling** (интервалы опроса квоты и задач), **Adaptive quota polling** (порог и быстрый интервал), **Notifications** (низкая квота, сброс), **Updates** (автообновление), **Startup** (launch at login).
+Семь секций: **Startup** (launch at login), **Menu bar** (стиль маркеров Letters / Colored dots, показ недели, отсчёта, счётчика задач, цвета дотов, сколько завершённых задач держать в поповере), **Polling** (интервалы опроса квоты и задач), **Adaptive quota polling** (порог и быстрый интервал), **Notifications** (низкая квота, сброс), **Updates** (автообновление), **About** (версия сборки).
 
 ## Публикация релизов и обновления
 

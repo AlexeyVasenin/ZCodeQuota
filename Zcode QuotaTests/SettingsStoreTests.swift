@@ -337,6 +337,75 @@ struct SettingsStoreTests {
         try await waitUntil(timeout: .seconds(1)) { state.applied.count == 2 }
         #expect(failing.launchAtLoginEnabled == true) // reverted to actual state
     }
+
+    // MARK: - Completed tasks limit
+
+    @Test
+    func clampCompletedLimitBoundaries() {
+        #expect(SettingsStore.clampCompletedLimit(0) == 0)
+        #expect(SettingsStore.clampCompletedLimit(10) == 10)
+        #expect(SettingsStore.clampCompletedLimit(-1) == 0)
+        #expect(SettingsStore.clampCompletedLimit(11) == 10)
+    }
+
+    @Test
+    @MainActor
+    func completedTasksLimitDefaultsToThree() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        let store = SettingsStore(defaults: suite)
+        #expect(store.completedTasksLimit == 3)
+    }
+
+    @Test
+    @MainActor
+    func completedTasksLimitClampsAndPersists() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        let store = SettingsStore(defaults: suite)
+
+        // Clamps 0...10 on set.
+        store.completedTasksLimit = 99
+        #expect(store.completedTasksLimit == 10)
+        store.completedTasksLimit = -5
+        #expect(store.completedTasksLimit == 0)
+        store.completedTasksLimit = 0 // legal value; hides the group
+        #expect(store.completedTasksLimit == 0)
+
+        // The clamped value persists across store recreation.
+        store.completedTasksLimit = 5
+        let reloaded = SettingsStore(defaults: suite)
+        #expect(reloaded.completedTasksLimit == 5)
+    }
+
+    @Test
+    @MainActor
+    func completedTasksLimitClampsStoredValueOnInit() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        suite.set(99, forKey: "completedTasksLimit")
+        #expect(SettingsStore(defaults: suite).completedTasksLimit == 10)
+
+        suite.set(-7, forKey: "completedTasksLimit")
+        #expect(SettingsStore(defaults: suite).completedTasksLimit == 0)
+    }
+
+    @Test
+    @MainActor
+    func completedTasksLimitFallsBackToDefaultOnNonIntValue() {
+        let name = "zcode-quota-tests-\(UUID().uuidString)"
+        let suite = UserDefaults(suiteName: name)!
+        defer { suite.removePersistentDomain(forName: name) }
+
+        suite.set("bogus", forKey: "completedTasksLimit")
+        #expect(SettingsStore(defaults: suite).completedTasksLimit == 3)
+    }
 }
 
 /// Mutable launch state shared with the injected settings closures.

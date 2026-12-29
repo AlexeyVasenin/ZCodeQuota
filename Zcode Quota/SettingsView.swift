@@ -73,7 +73,7 @@ final class UpdaterState: @unchecked Sendable {
 }
 
 /// Settings form: menu bar contents, polling (quota + task), adaptive quota
-/// polling, notifications, updates (Sparkle), startup.
+/// polling, notifications, task list, updates (Sparkle), startup, about.
 ///
 /// Text fields edit local drafts and commit on submit/leave so partial input
 /// is never clamped mid-typing; the color pickers (visible in colored-dots
@@ -88,6 +88,7 @@ struct SettingsView: View {
     @State private var thresholdDraft: String
     @State private var fastThresholdDraft: String
     @State private var fastIntervalDraft: String
+    @State private var completedLimitDraft: String
     @State private var fiveHourColor: Color
     @State private var weekColor: Color
 
@@ -99,6 +100,7 @@ struct SettingsView: View {
         _thresholdDraft = State(initialValue: String(store.lowQuotaThresholdPercent))
         _fastThresholdDraft = State(initialValue: String(store.fastPollLowThresholdPercent))
         _fastIntervalDraft = State(initialValue: String(store.fastPollIntervalSeconds))
+        _completedLimitDraft = State(initialValue: String(store.completedTasksLimit))
         _fiveHourColor = State(
             initialValue: SettingsStore.color(fromHex: store.fiveHourDotHex).map { Color(nsColor: $0) } ?? .blue
         )
@@ -109,6 +111,12 @@ struct SettingsView: View {
 
     var body: some View {
         Form {
+            Section {
+                Toggle("Launch at login", isOn: $store.launchAtLoginEnabled)
+            } header: {
+                Text("Startup")
+            }
+
             Section {
                 Picker("Quota markers", selection: $store.menuBarMarkerStyle) {
                     ForEach(MenuBarMarkerStyle.allCases) { style in
@@ -129,10 +137,14 @@ struct SettingsView: View {
                             store.weekDotHex = SettingsStore.hex(fromColor: NSColor(newValue))
                         }
                 }
+                TextField("Completed tasks to show", text: $completedLimitDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(commitCompletedLimit)
+                    .onDisappear(perform: commitCompletedLimit)
             } header: {
                 Text("Menu bar")
             } footer: {
-                Text("The counter next to ▸ shows running tasks plus active subagents; hiding it keeps the ▸ indicator itself visible.")
+                Text("The counter next to ▸ shows running tasks plus active subagents; hiding it keeps the ▸ indicator itself visible. Completed tasks are kept in the popover for reference only; 0 hides the group. Range: 0–10.")
             }
 
             Section {
@@ -197,14 +209,47 @@ struct SettingsView: View {
             }
 
             Section {
-                Toggle("Launch at login", isOn: $store.launchAtLoginEnabled)
+                HStack {
+                    Text("Version")
+                    Spacer()
+                    Text(versionText)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        // Selectable, so the version can be copied for
+                        // bug reports.
+                        .textSelection(.enabled)
+                }
             } header: {
-                Text("Startup")
+                Text("About")
+            } footer: {
+                Text("Updates arrive automatically via GitHub Releases; see the Updates section above.")
             }
         }
         .formStyle(.grouped)
         .frame(width: 420)
         .padding()
+    }
+
+    /// The app's version from the built bundle: short version plus build
+    /// number, e.g. "1.0.1 (202612290617)". Missing or empty keys are
+    /// skipped defensively; when neither exists the text is just "–".
+    private var versionText: String {
+        func bundleValue(_ key: String) -> String? {
+            guard let text = Bundle.main.infoDictionary?[key] as? String, !text.isEmpty else {
+                return nil
+            }
+            return text
+        }
+        let version = bundleValue("CFBundleShortVersionString")
+        let build = bundleValue("CFBundleVersion")
+        // The getter has preceding statements, so the switch expression
+        // needs an explicit return (implicit return is single-statement only).
+        return switch (version, build) {
+        case let (short?, build?): "\(short) (\(build))"
+        case let (short?, nil): short
+        case let (nil, build?): build
+        case (nil, nil): "–"
+        }
     }
 
     /// Enabling low-quota alerts asks for notification permission first; the
@@ -258,5 +303,12 @@ struct SettingsView: View {
             store.fastPollIntervalSeconds = seconds
         }
         fastIntervalDraft = String(store.fastPollIntervalSeconds)
+    }
+
+    private func commitCompletedLimit() {
+        if let limit = Int(completedLimitDraft.trimmingCharacters(in: .whitespaces)) {
+            store.completedTasksLimit = limit
+        }
+        completedLimitDraft = String(store.completedTasksLimit)
     }
 }

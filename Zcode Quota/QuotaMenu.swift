@@ -210,8 +210,8 @@ struct QuotaMenuContent: View {
     private static let zcodeBundleID = "dev.zcode.app"
 
     let model: QuotaViewModel
-    /// Live settings: the week line's visibility. Nil keeps the default
-    /// (shown).
+    /// Live settings: the week line's visibility and the completed-task
+    /// count. Nils keep the defaults (week shown; 3 completed rows).
     let settings: SettingsStore?
     let taskMonitor: TaskMonitor?
     @Environment(\.openSettings) private var openSettings
@@ -243,8 +243,10 @@ struct QuotaMenuContent: View {
     /// The tasks block: a quiet uppercase label header, then rows
     /// grouped by status — running work first, then rows that need
     /// attention, then the latest completed (a status panel, not a
-    /// history log; empty groups hide entirely). The running and
-    /// attention groups share today's 8-row activity budget, split by
+    /// history log; its count is settings-driven — default 3, range
+    /// 0–10, and 0 hides the group; empty groups hide entirely).
+    /// The running and attention groups share today's 8-row activity
+    /// budget, split by
     /// `TaskMonitor.activeStatusGroups` — one app-wide definition of
     /// attention (needs_attention status OR a stalled session, the
     /// same precedence the row marker and the menu bar's "!" apply;
@@ -275,8 +277,10 @@ struct QuotaMenuContent: View {
             Array(activeTasks),
             stalled: taskMonitor?.stalledTaskIDs ?? []
         )
-        // Completed status panel: latest 3 only, not a history log.
-        let completedTasks = tasks.filter { $0.status == .completed }.prefix(3)
+        // Completed status panel: the settings-driven latest few, not a
+        // history log (0 empties the group and taskGroup hides it).
+        let completedLimit = settings?.completedTasksLimit ?? 3
+        let completedTasks = tasks.filter { $0.status == .completed }.prefix(completedLimit)
         if taskMonitor?.lastError != nil {
             Text("Tasks unavailable")
                 .font(.caption)

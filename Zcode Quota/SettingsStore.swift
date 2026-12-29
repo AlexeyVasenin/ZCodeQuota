@@ -47,6 +47,7 @@ final class SettingsStore {
     private static let fastPollLowThresholdKey = "fastPollLowThresholdPercent"
     private static let fastPollIntervalKey = "fastPollIntervalSeconds"
     private static let taskPollIntervalKey = "taskPollIntervalSeconds"
+    private static let completedTasksLimitKey = "completedTasksLimit"
 
     static let defaultFiveHourDotHex = "#0A84FF"
     static let defaultWeekDotHex = "#30D158"
@@ -71,6 +72,7 @@ final class SettingsStore {
     private var _fastPollLowThresholdPercent: Int
     private var _fastPollIntervalSeconds: Int
     private var _taskPollIntervalSeconds: Int
+    private var _completedTasksLimit: Int
 
     init(
         defaults: UserDefaults = .standard,
@@ -109,6 +111,9 @@ final class SettingsStore {
         )
         _taskPollIntervalSeconds = Self.clampTaskInterval(
             (defaults.object(forKey: Self.taskPollIntervalKey) as? Int) ?? 3
+        )
+        _completedTasksLimit = Self.clampCompletedLimit(
+            (defaults.object(forKey: Self.completedTasksLimitKey) as? Int) ?? 3
         )
     }
 
@@ -290,6 +295,25 @@ final class SettingsStore {
     /// Clamps a percent to 1...100.
     static func clampPercent(_ percent: Int) -> Int {
         min(max(percent, 1), 100)
+    }
+
+    // MARK: - Task list
+
+    /// How many completed tasks the popover's task section keeps visible;
+    /// 0 hides the completed group (clamped 0...10 on set). The default 3
+    /// matches the popover's original hardcoded behavior.
+    var completedTasksLimit: Int {
+        get { _completedTasksLimit }
+        set {
+            let clamped = Self.clampCompletedLimit(newValue)
+            _completedTasksLimit = clamped
+            defaults.set(clamped, forKey: Self.completedTasksLimitKey)
+        }
+    }
+
+    /// Clamps a completed-task limit to the supported 0...10 range.
+    static func clampCompletedLimit(_ limit: Int) -> Int {
+        min(max(limit, 0), 10)
     }
 
     // MARK: - Hex color helpers
