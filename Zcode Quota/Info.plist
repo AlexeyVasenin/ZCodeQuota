@@ -9,12 +9,9 @@
 	  standard key (bundle id, versions, LSUIElement, display name) comes from
 	  the generated side. The synchronized-folder membership exclusion in
 	  project.xcproj keeps this file out of Copy Bundle Resources.
-
-	  SUFeedURL is a PLACEHOLDER — swap owner/repo before shipping a real
-	  release (see README, «Публикация релизов и обновления»).
 	-->
 	<key>SUFeedURL</key>
-	<string>https://github.com/PLACEHOLDER/PLACEHOLDER/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/AlexeyVasenin/ZCodeQuota/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>zS1wpAppMAMDN0+MLSfr4tHYBadtvgUBAShHpO3CT54=</string>
 	<key>SUEnableAutomaticChecks</key>
