@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Sparkle update keys. This file is merged with the build system's
+	  generated Info.plist (GENERATE_INFOPLIST_FILE stays YES; INFOPLIST_FILE
+	  points here), so it intentionally holds ONLY the Sparkle keys — every
+	  standard key (bundle id, versions, LSUIElement, display name) comes from
+	  the generated side. The synchronized-folder membership exclusion in
+	  project.xcproj keeps this file out of Copy Bundle Resources.
+
+	  SUFeedURL is a PLACEHOLDER — swap owner/repo before shipping a real
+	  release (see README, «Публикация релизов и обновления»).
+	-->
+	<key>SUFeedURL</key>
+	<string>https://github.com/PLACEHOLDER/PLACEHOLDER/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>zS1wpAppMAMDN0+MLSfr4tHYBadtvgUBAShHpO3CT54=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+</dict>
+</plist>

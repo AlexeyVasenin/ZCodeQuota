@@ -1,13 +1,88 @@
+import Sparkle
 import SwiftUI
 
+/// Bridges Sparkle's KVO-compliant `SPUUpdater` state into SwiftUI
+/// observation. `SPUUpdater` is an Objective-C, MainActor-imported object:
+/// a plain SwiftUI binding would show stale values once Sparkle flips state
+/// on its own (a scheduled check session starting or ending while the
+/// Settings window sits open). KVO handlers extract the new value (the
+/// nonisolated `NSKeyValueObservedChange` — the observed object itself is
+/// never touched, honoring the updater's MainActor import isolation) and
+/// enqueue a main-actor task that rewrites these `@Observable` properties,
+/// re-rendering the Updates section.
+///
+/// This object is owned by the App for its whole lifetime (like the stores
+/// and monitors), so the KVO tokens' handlers capture `self` STRONGLY on
+/// purpose: weak closure captures are mutable boxes, which concurrency
+/// checking rejects in `@Sendable` handlers, and the token → handler →
+/// self arc never needs breaking anyway.
+///
+/// `@unchecked Sendable` is a narrow, deliberate exception: Foundation's
+/// KVO change handlers and the enqueued tasks are `@Sendable`, so the
+/// captured `self` must be Sendable. Every stored property stays
+/// main-actor-confined — handlers only read the change value and enqueue,
+/// and all writes run inside the main-actor task.
+@MainActor @Observable
+final class UpdaterState: @unchecked Sendable {
+    /// Whether the user may start a check right now (false while the feed or
+    /// an update is downloading); KVO-synced from `canCheckForUpdates`.
+    private(set) var canCheckForUpdates: Bool
+    /// Whether scheduled checks are on. Sparkle persists this itself (seeded
+    /// by the `SUEnableAutomaticChecks` plist value), so no UserDefaults
+    /// duplication here; KVO-synced.
+    private(set) var automaticallyChecksForUpdates: Bool
+
+    @ObservationIgnored private let updater: SPUUpdater
+    @ObservationIgnored private var observations: [NSKeyValueObservation] = []
+
+    init(updater: SPUUpdater) {
+        self.updater = updater
+        canCheckForUpdates = updater.canCheckForUpdates
+        automaticallyChecksForUpdates = updater.automaticallyChecksForUpdates
+        // Attached in a separate step (not inline in init): a closure may
+        // not capture self until every stored property is initialized.
+        startObserving()
+    }
+
+    /// Attaches the KVO observations (called once, from init).
+    private func startObserving() {
+        observations = [
+            updater.observe(\.canCheckForUpdates, options: [.new]) { _, change in
+                guard let value = change.newValue else { return }
+                Task { @MainActor in self.canCheckForUpdates = value }
+            },
+            updater.observe(\.automaticallyChecksForUpdates, options: [.new]) { _, change in
+                guard let value = change.newValue else { return }
+                Task { @MainActor in self.automaticallyChecksForUpdates = value }
+            },
+        ]
+    }
+
+    /// User toggled scheduled checks; Sparkle persists the value and fires
+    /// KVO back, which re-syncs `automaticallyChecksForUpdates`.
+    func setAutomaticallyChecks(_ enabled: Bool) {
+        updater.automaticallyChecksForUpdates = enabled
+    }
+
+    /// User-initiated check; Sparkle presents its own progress window and
+    /// asks before installing. A no-op while a session is in progress (the
+    /// button is disabled then via `canCheckForUpdates`).
+    func startUserInitiatedCheck() {
+        updater.checkForUpdates()
+    }
+}
+
 /// Settings form: menu bar contents, polling (quota + task), adaptive quota
-/// polling, notifications, startup.
+/// polling, notifications, updates (Sparkle), startup.
 ///
 /// Text fields edit local drafts and commit on submit/leave so partial input
 /// is never clamped mid-typing; the color pickers (visible in colored-dots
 /// mode) commit on change (the store setter just persists a hex string).
 struct SettingsView: View {
     @Bindable var store: SettingsStore
+    /// App-lifetime Sparkle state (owned by `ZcodeQuotaApp`), not per-window
+    /// @State — see `UpdaterState` for why it must outlive this view.
+    private let updaterState: UpdaterState
     @State private var draft: String
     @State private var taskIntervalDraft: String
     @State private var thresholdDraft: String
@@ -16,8 +91,9 @@ struct SettingsView: View {
     @State private var fiveHourColor: Color
     @State private var weekColor: Color
 
-    init(store: SettingsStore) {
+    init(store: SettingsStore, updater: UpdaterState) {
         self.store = store
+        self.updaterState = updater
         _draft = State(initialValue: String(store.pollIntervalSeconds))
         _taskIntervalDraft = State(initialValue: String(store.taskPollIntervalSeconds))
         _thresholdDraft = State(initialValue: String(store.lowQuotaThresholdPercent))
@@ -103,6 +179,21 @@ struct SettingsView: View {
                 Text("Notifications")
             } footer: {
                 Text("Low-quota alerts fire once when the remaining percent drops below the threshold; reset alerts fire when the 5-hour window refreshes. Threshold range: 1–90.")
+            }
+
+            Section {
+                Toggle("Automatically check for updates", isOn: Binding(
+                    get: { updaterState.automaticallyChecksForUpdates },
+                    set: { updaterState.setAutomaticallyChecks($0) }
+                ))
+                Button("Check for Updates Now") {
+                    updaterState.startUserInitiatedCheck()
+                }
+                .disabled(!updaterState.canCheckForUpdates)
+            } header: {
+                Text("Updates")
+            } footer: {
+                Text("Checks the appcast on GitHub Releases once a day, or on demand here. Each update is verified against the EdDSA public key built into the app and is installed only after you confirm.")
             }
 
             Section {

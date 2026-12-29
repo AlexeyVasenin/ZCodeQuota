@@ -1,3 +1,4 @@
+import Sparkle
 import SwiftUI
 import UserNotifications
 
@@ -8,6 +9,12 @@ struct ZcodeQuotaApp: App {
     @State private var model: QuotaViewModel
     @State private var settingsStore: SettingsStore
     @State private var taskMonitor: TaskMonitor
+    /// Owns Sparkle's update scheduler for the app's lifetime; releasing it
+    /// would stop every future update check (hence @State on the App).
+    @State private var updaterController: SPUStandardUpdaterController
+    /// KVO bridge for the Settings ▸ Updates section; app-lifetime like the
+    /// objects above (its KVO tokens strong-capture it by design).
+    @State private var updaterState: UpdaterState
 
     init() {
         let settings = SettingsStore()
@@ -21,14 +28,26 @@ struct ZcodeQuotaApp: App {
         // binary's ACL grant, so the launch-time fetch (start() ->
         // resolveTokens) would pop a SecurityAgent dialog and hang the test
         // runner. Constructing the view model and monitor is
-        // side-effect-free; only start() fetches/polls.
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+        // side-effect-free; only start() fetches/polls. The same guard also
+        // keeps Sparkle's scheduler unstarted there: an unstarted updater
+        // never contacts the feed, so tests stay offline and deterministic
+        // (bridging its state is still safe — KVO just never fires).
+        let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        let updaterController = SPUStandardUpdaterController(
+            startingUpdater: !isTestHost,
+            updaterDelegate: nil,
+            userDriverDelegate: nil
+        )
+        let updaterState = UpdaterState(updater: updaterController.updater)
+        if !isTestHost {
             model.start()
             monitor.start()
         }
         _model = State(initialValue: model)
         _settingsStore = State(initialValue: settings)
         _taskMonitor = State(initialValue: monitor)
+        _updaterController = State(initialValue: updaterController)
+        _updaterState = State(initialValue: updaterState)
     }
 
     var body: some Scene {
@@ -40,7 +59,7 @@ struct ZcodeQuotaApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(store: settingsStore)
+            SettingsView(store: settingsStore, updater: updaterState)
         }
     }
 }

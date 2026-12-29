@@ -12,6 +12,7 @@
 - **Быстрая полоса внимания** — если открытый ход ZCode молчит ≥20 с после завершения запроса модели, значит CLI ждёт вас (диалог разрешения / вопрос): задача вспыхивает в NEEDS ATTENTION, «!» появляется в строке меню; гаснет в течение секунды после ответа. Работает и для субагентов (наследуется родительской строкой), и для очереди из нескольких диалогов.
 - **Адаптивный поллинг квоты** — частые опросы у порога и после сброса, редкие в остальное время.
 - **Уведомления** — при низкой 5-часовой квоте и при сбросе окна.
+- **Автообновление (Sparkle 2)** — раз в сутки приложение проверяет appcast на GitHub Releases и по кнопке «Check for Updates Now»; скачивание проверяется по подписи EdDSA и ставится только после подтверждения.
 - **Launch at login** через `SMAppService`.
 
 ## Сборка
@@ -22,6 +23,8 @@ xcodebuild -project "Zcode Quota.xcodeproj" -scheme "Zcode Quota" \
 ```
 
 Приложение: `.build-dd/Build/Products/Debug/ZCode Quota.app`. Release — та же команда с `-configuration Release` (результат в `.build-release/…/Release/`).
+
+Первая сборка подтянет Sparkle 2.11.1 через Swift Package Manager (удалённый пакет, версия зафиксирована точно; фиксация — в `Zcode Quota.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`).
 
 Тесты: `… test` (Swift Testing; сейчас 173 теста в 12 наборах).
 
@@ -36,7 +39,28 @@ xcodebuild -project "Zcode Quota.xcodeproj" -scheme "Zcode Quota" \
 
 ## Настройки
 
-Пять секций: **Menu bar** (стиль маркеров Letters / Colored dots, показ недели, отсчёта, счётчика задач, цвета дотов), **Polling** (интервалы опроса квоты и задач), **Adaptive quota polling** (порог и быстрый интервал), **Notifications** (низкая квота, сброс), **Startup** (launch at login).
+Шесть секций: **Menu bar** (стиль маркеров Letters / Colored dots, показ недели, отсчёта, счётчика задач, цвета дотов), **Polling** (интервалы опроса квоты и задач), **Adaptive quota polling** (порог и быстрый интервал), **Notifications** (низкая квота, сброс), **Updates** (автообновление), **Startup** (launch at login).
+
+## Публикация релизов и обновления
+
+Обновления доставляет Sparkle 2: приложение раз в сутки (`SUScheduledCheckInterval`) и по кнопке проверяет appcast на GitHub Releases, скачивание проверяется по подписи EdDSA и ставится только после подтверждения пользователя (`SUAutomaticallyUpdate` намеренно не задан).
+
+Однократная настройка:
+
+1. Репозиторий на GitHub: `git remote add origin https://github.com/<owner>/<repo>.git` (скрипт также понимает `REPO=<owner>/<repo>` в окружении).
+2. Впишите реальный `owner/repo` вместо PLACEHOLDER в `SUFeedURL` (`Zcode Quota/Info.plist`).
+3. Ключи EdDSA уже сгенерированы: закрытый ключ лежит в login Keychain (`tools/sparkle/generate_keys`; не коммитится, не печатается), публичный — в `SUPublicEDKey` того же Info.plist.
+4. `gh auth login` — если хотите создавать релизы из скрипта автоматически.
+
+Публикация:
+
+```
+scripts/publish-release.sh v1.1
+```
+
+Скрипт собирает Release с подменёнными `MARKETING_VERSION`/`CURRENT_PROJECT_VERSION` (номер сборки — метка времени, монотонная для Sparkle), пакует `.app` через `ditto`, подписывает архив `tools/sparkle/sign_update` (Keychain может спросить разрешение), собирает `appcast.xml` и создаёт GitHub Release через `gh` — а без аутентификации печатает точные ручные шаги. К каждому релизу прикладывается свежий appcast с единственным item: `SUFeedURL` указывает на `releases/latest/download/appcast.xml`, поэтому достаточно самого нового файла.
+
+Поведение при обновлении: уже установленное приложение показывает стандартный диалог Sparkle (скачать → подтвердить установку). Gatekeeper при обновлениях НЕ спрашивается — Sparkle снимает карантинный атрибут перед установкой. Keychain может спросить «Разрешить» один раз после каждого обновления: подпись ad-hoc у нового бандла другая, грант доступа привязан к сигнатуре бинарника.
 
 ## Документация
 
