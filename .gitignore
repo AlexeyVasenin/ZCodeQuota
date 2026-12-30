@@ -4,3 +4,4 @@ xcuserdata/
 *.xcuserstate
 .DS_Store
 原型/
+*.profraw

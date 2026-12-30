@@ -6,7 +6,8 @@ import SwiftUI
 /// snapshot exists, and a neutral placeholder before the first successful
 /// fetch. Under 10 percent remaining the percent turns red, in both marker
 /// styles. Trailing segments flag active ZCode tasks (▸ with the
-/// active-session count, ! needs attention). Quota markers follow
+/// active-session count, ✓ finished-but-unviewed tasks to review,
+/// ! needs attention). Quota markers follow
 /// `menuBarMarkerStyle`: letter prefixes ("5h N% · W N%", the mono
 /// default) or the opt-in colored dots ("● N%" pairs) in the stored
 /// colors.
@@ -24,6 +25,9 @@ struct QuotaMenuBarLabel: View {
             // (subagents stay out of the task list but count as work).
             let workCount = taskMonitor?.activeWorkCount ?? 0
             let needsAttention = taskMonitor?.needsUserAction ?? false
+            // Finished-but-unviewed count: the client's unread dot, the
+            // same data the popover's COMPLETED group shows.
+            let finishedCount = taskMonitor?.completedUnreadTasks.count ?? 0
             Image(nsImage: Self.statusImage(
                 for: snapshot,
                 now: model.now,
@@ -34,6 +38,7 @@ struct QuotaMenuBarLabel: View {
                 weekDotColor: settings.flatMap { SettingsStore.color(fromHex: $0.weekDotHex) } ?? .systemGreen,
                 sessionCount: workCount,
                 showSessionCount: showSessionCount,
+                completedUnreadCount: finishedCount,
                 hasNeedsAttentionTasks: needsAttention
             ))
             .accessibilityLabel(accessibilityText(
@@ -42,6 +47,7 @@ struct QuotaMenuBarLabel: View {
                 showResetCountdown: showResetCountdown,
                 now: model.now,
                 activeWorkCount: workCount,
+                completedUnreadCount: finishedCount,
                 needsAttention: needsAttention
             ))
         } else {
@@ -57,6 +63,7 @@ struct QuotaMenuBarLabel: View {
         showResetCountdown: Bool,
         now: Date,
         activeWorkCount: Int,
+        completedUnreadCount: Int,
         needsAttention: Bool
     ) -> String {
         var text = "Zcode quota: 5 hour window \(snapshot.percentRemaining) percent remaining"
@@ -64,7 +71,10 @@ struct QuotaMenuBarLabel: View {
             text += "; week \(week.percentRemaining) percent remaining"
         }
         if activeWorkCount > 0 {
-            text += "; \(activeWorkCount) ZCode tasks running"
+            text += "; \(activeWorkCount) ZCode task\(activeWorkCount == 1 ? "" : "s") running"
+        }
+        if completedUnreadCount > 0 {
+            text += "; \(completedUnreadCount) completed task\(completedUnreadCount == 1 ? "" : "s") to review"
         }
         if needsAttention {
             text += "; ZCode needs your attention"
@@ -113,6 +123,7 @@ struct QuotaMenuBarLabel: View {
         weekDotColor: NSColor,
         sessionCount: Int,
         showSessionCount: Bool,
+        completedUnreadCount: Int,
         hasNeedsAttentionTasks: Bool
     ) -> NSImage {
         let dotFont = NSFont.systemFont(ofSize: 9, weight: .semibold)
@@ -126,7 +137,7 @@ struct QuotaMenuBarLabel: View {
 
         // Segment assembly, joined by " · " separators; empty segments leave
         // no orphans. Letters mode (the mono default) reads
-        // "5h 77% · W 44% · ▸2 · ⏱ 2:14"; colored-dots mode swaps the
+        // "5h 77% · W 44% · ▸2 · ✓1 · ⏱ 2:14"; colored-dots mode swaps the
         // letter prefixes for "●" dots in the stored colors.
         let fiveHourColor: NSColor = snapshot.remainingFraction < 0.1 ? .red : .labelColor
         var segments: [[NSAttributedString]] = []
@@ -162,6 +173,13 @@ struct QuotaMenuBarLabel: View {
                 workSegment.append(NSAttributedString(string: "\(sessionCount)", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor]))
             }
             segments.append(workSegment)
+        }
+        if completedUnreadCount > 0 {
+            // Finished-but-unviewed segment: "✓ N" — the glyph reads as a
+            // word, so it takes an inner space (unlike the flag-tight
+            // "▸N"). Neutral labelColor: finished work is informational,
+            // not a problem — red stays reserved for problems.
+            segments.append([NSAttributedString(string: "✓ \(completedUnreadCount)", attributes: [.font: textFont, .foregroundColor: NSColor.labelColor])])
         }
         if hasNeedsAttentionTasks {
             segments.append([NSAttributedString(string: "!", attributes: [.font: bangFont, .foregroundColor: NSColor.systemRed, .baselineOffset: bangBaselineOffset])])

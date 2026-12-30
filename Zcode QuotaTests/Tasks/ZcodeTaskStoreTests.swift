@@ -1597,6 +1597,93 @@ struct ZcodeTaskStoreTests {
         #expect(groups.running.isEmpty)
         #expect(groups.attention.isEmpty)
     }
+
+    // MARK: - completedUnreadTasks (finished-but-unviewed aggregate)
+
+    /// Starts a monitor over a fixture DB with no log activity, so every
+    /// row keeps its stored status and unread state.
+    @MainActor
+    private func makeQuietMonitor(_ rows: [FixtureRow]) async throws -> (TaskMonitor, URL) {
+        let url = try makeFixtureDatabase(rows)
+        let monitor = TaskMonitor(
+            store: ZcodeTaskStore(databaseURL: url),
+            pollInterval: .milliseconds(200),
+            logSource: { [] as [CliSessionEvent] }
+        )
+        monitor.start()
+        try await waitUntil(timeout: .seconds(1)) {
+            monitor.tasks.count == rows.filter { $0.deleted == 0 && $0.archived == 0 }.count && monitor.lastError == nil
+        }
+        return (monitor, url)
+    }
+
+    @Test
+    @MainActor
+    func completedUnreadTasksContainsOnlyUnviewedCompletedRows() async throws {
+        let (monitor, url) = try await makeQuietMonitor([
+            FixtureRow(id: "t_unread", title: "Unread completed", status: "completed", workspace: "/w/1",
+                       updatedAt: 1_600_000_000_000, unreadAtMs: 1_795_000_000_000),
+            FixtureRow(id: "t_viewed", title: "Viewed completed", status: "completed", workspace: "/w/2",
+                       updatedAt: 1_600_000_000_100),
+            FixtureRow(id: "t_unread_running", title: "Unread but running", status: "running", workspace: "/w/3",
+                       updatedAt: 1_600_000_000_200, unreadAtMs: 1_795_000_000_000),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        defer { monitor.stop() }
+
+        // Only completed + unread qualifies.
+        #expect(monitor.completedUnreadTasks.map(\.id) == ["t_unread"])
+        // Count drives the menu bar ✓ segment gate: exactly one segment.
+        #expect(monitor.completedUnreadTasks.count == 1)
+    }
+
+    @Test
+    @MainActor
+    func completedUnreadTasksCountsEachUnviewedCompletedRow() async throws {
+        let (monitor, url) = try await makeQuietMonitor([
+            FixtureRow(id: "t_unread_1", title: "Unread 1", status: "completed", workspace: "/w/1",
+                       updatedAt: 1_600_000_000_000, unreadAtMs: 1_795_000_000_000),
+            FixtureRow(id: "t_unread_2", title: "Unread 2", status: "completed", workspace: "/w/2",
+                       updatedAt: 1_600_000_000_100, unreadAtMs: 1_795_000_100_000),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        defer { monitor.stop() }
+
+        // Two unread completed rows → segment shows "✓ 2".
+        #expect(Set(monitor.completedUnreadTasks.map(\.id)) == ["t_unread_1", "t_unread_2"])
+        #expect(monitor.completedUnreadTasks.count == 2)
+    }
+
+    @Test
+    @MainActor
+    func runningAttentionAndCompletedUnreadPartitionAllTasks() async throws {
+        let (monitor, url) = try await makeQuietMonitor([
+            FixtureRow(id: "t_run", title: "Running", status: "running", workspace: "/w/1",
+                       updatedAt: 1_600_000_000_000),
+            FixtureRow(id: "t_attn", title: "Attention", status: "needs_attention", workspace: "/w/2",
+                       updatedAt: 1_600_000_000_100),
+            FixtureRow(id: "t_unread", title: "Unread completed", status: "completed", workspace: "/w/3",
+                       updatedAt: 1_600_000_000_200, unreadAtMs: 1_795_000_000_000),
+            FixtureRow(id: "t_viewed", title: "Viewed completed", status: "completed", workspace: "/w/4",
+                       updatedAt: 1_600_000_000_300),
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+        defer { monitor.stop() }
+
+        let running = Set(monitor.runningTasks.map(\.id))
+        let attention = Set(monitor.needsAttentionTasks.map(\.id))
+        let unread = Set(monitor.completedUnreadTasks.map(\.id))
+
+        // Disjoint: no task lands in two aggregates.
+        #expect(running.isDisjoint(with: attention))
+        #expect(running.isDisjoint(with: unread))
+        #expect(attention.isDisjoint(with: unread))
+        // Exhaustive over the mixed fixture: running + attention +
+        // finished-unread; viewed completed belongs to none of them.
+        #expect(running == ["t_run"])
+        #expect(attention == ["t_attn"])
+        #expect(unread == ["t_unread"])
+    }
 }
 
 /// A task store that counts loads and returns a fixed list.

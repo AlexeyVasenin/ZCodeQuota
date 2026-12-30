@@ -17,3 +17,4 @@
 - Учётные данные: никогда не печатать и не логировать токены/ключи (Keychain, `credentials.json`, заголовки запросов). Приватный EdDSA-ключ Sparkle живёт только в login Keychain.
 - База задач: доступ только read-only (`mode=ro`), запись запрещена.
 - Сборка: `xcodebuild -project "Zcode Quota.xcodeproj" -scheme "Zcode Quota" -derivedDataPath .build-dd -destination 'platform=macOS,arch=arm64'` (build/test). Ожидание: ноль предупреждений, кроме шума `appintentsmetadataprocessor`; тесты — одним прогоном.
+- После того как Sparkle устанавливал обновление в бандл по пути `.build-dd` (живая E2E), инкрементальные пересборки в этот же путь могут давать бандл, который молча не регистрирует статус-айтем. Для перезапуска в цикле разработки использовать свежий derived-data путь (например `.build-dev`) или `clean build`.

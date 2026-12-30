@@ -232,6 +232,13 @@ final class TaskMonitor {
         return tasks.filter { $0.status.requiresAttention || stalled.contains($0.id) }
     }
 
+    /// Finished-but-unviewed tasks (the client's unread dot still lit):
+    /// the source for the menu bar's ✓ segment and the popover's
+    /// COMPLETED group.
+    var completedUnreadTasks: [ZcodeTask] {
+        tasks.filter { $0.status == .completed && $0.unreadAt != nil }
+    }
+
     /// Sessions with an active turn silent past the stall threshold — shown
     /// with the "!" marker in the menu rows. Subagent sessions are excluded:
     /// they routinely run long silent tool calls, so flagging them would
