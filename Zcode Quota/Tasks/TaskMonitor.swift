@@ -643,14 +643,16 @@ final class TaskMonitor {
     /// indication — a genuine needs_attention still wins, and so does a
     /// subagent's own blocked-on-user wait (attention: the subagent is
     /// never rendered, the parent carries it) — and refresh the row's
-    /// age to the newest subagent event.
+    /// age to the newest subagent event. Other input-row fields (the
+    /// workspace path, the unread dot) forward unchanged.
     private static func withSubagents(_ task: ZcodeTask, _ subagents: SubagentActivity, attention: Bool) -> ZcodeTask {
         ZcodeTask(
             id: task.id,
             title: task.title,
             status: (task.status == .needsAttention || attention) ? .needsAttention : .running,
             workspacePath: task.workspacePath,
-            updatedAt: max(task.updatedAt, subagents.lastActivity)
+            updatedAt: max(task.updatedAt, subagents.lastActivity),
+            unreadAt: task.unreadAt
         )
     }
 

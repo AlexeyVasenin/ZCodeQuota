@@ -14,6 +14,9 @@ struct ZcodeTaskStoreTests {
         let updatedAt: Int
         var deleted: Int = 0
         var archived: Int = 0
+        /// Raw epoch-milliseconds for `unread_at`; nil inserts SQL NULL
+        /// (the "viewed" state) exactly like the omitted column did.
+        var unreadAtMs: Int? = nil
     }
 
     /// Creates a fixture database with the ZCode `tasks` schema and rows.
@@ -37,8 +40,8 @@ struct ZcodeTaskStoreTests {
         """)
         for row in rows {
             try exec(db, """
-            INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status, updated_at, deleted, archived)
-            VALUES (\(sqlLiteral("ws-\(row.id)")), \(sqlLiteral(row.workspace)), \(sqlLiteral(row.id)), \(sqlLiteral(row.title)), \(sqlLiteral(row.status)), \(row.updatedAt), \(row.deleted), \(row.archived));
+            INSERT INTO tasks (workspace_key, workspace_path, task_id, title, task_status, updated_at, unread_at, deleted, archived)
+            VALUES (\(sqlLiteral("ws-\(row.id)")), \(sqlLiteral(row.workspace)), \(sqlLiteral(row.id)), \(sqlLiteral(row.title)), \(sqlLiteral(row.status)), \(row.updatedAt), \(row.unreadAtMs.map(String.init) ?? "NULL"), \(row.deleted), \(row.archived));
             """)
         }
         return url
@@ -1431,6 +1434,77 @@ struct ZcodeTaskStoreTests {
 
         // No crash, no subagent id ever surfaced as a parent.
         #expect(TaskMonitor.attentionSubagentParents(sessions: sessions, now: t0).isEmpty)
+    }
+
+    // MARK: - Unread dot (unread_at)
+
+    @Test
+    func viewedCompletedRowLoadsUnreadAtAsNil() throws {
+        // NULL in `unread_at` means "viewed": it must stay nil, never
+        // degrade to epoch 0 via the int64 read.
+        let url = try makeFixtureDatabase([
+            FixtureRow(id: "t_viewed", title: "Viewed", status: "completed", workspace: "/w/v", updatedAt: 1_600_000_000_000)
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let tasks = try ZcodeTaskStore(databaseURL: url).loadTasks()
+
+        #expect(tasks.count == 1)
+        #expect(tasks[0].status == .completed)
+        #expect(tasks[0].unreadAt == nil)
+    }
+
+    @Test
+    func unreadCompletedRowLoadsExactUnreadAtDate() throws {
+        // A non-NULL `unread_at` is epoch-milliseconds and must surface
+        // as the exact corresponding Date.
+        let unreadMs = 1_795_123_456_789
+        let url = try makeFixtureDatabase([
+            FixtureRow(id: "t_unread", title: "Unread", status: "completed", workspace: "/w/u",
+                       updatedAt: 1_600_000_000_000, unreadAtMs: unreadMs)
+        ])
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let tasks = try ZcodeTaskStore(databaseURL: url).loadTasks()
+
+        #expect(tasks[0].unreadAt == Date(timeIntervalSince1970: Double(unreadMs) / 1000))
+    }
+
+    @Test
+    func mergeWithActiveSubagentsKeepsTheRowsUnreadAt() {
+        // withSubagents rebuilds the parent row while its subagents work:
+        // status and updatedAt change, but the unread dot must forward
+        // unchanged — a finished-but-unviewed parent stays unread.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let unread = Date(timeIntervalSince1970: 1_795_000_000)
+        let rows = [ZcodeTask(id: "sess_parent", title: "Unread parent",
+                              status: .completed, workspacePath: "/w/p",
+                              updatedAt: t0.addingTimeInterval(-3600), unreadAt: unread)]
+        let sessions: [String: TaskMonitor.SessionState] = [
+            "sess_subagent_agent_a": .init(lastActivity: t0, turnActive: true, parentSessionId: "sess_parent")
+        ]
+
+        let merged = TaskMonitor.merged(rows: rows, sessions: sessions, now: t0)
+
+        #expect(merged.count == 1)
+        #expect(merged[0].status == .running) // rebuilt by withSubagents
+        #expect(merged[0].unreadAt == unread)
+    }
+
+    @Test
+    func syntheticRowsCarryNoUnreadAt() {
+        // A session with no DB row is synthesized from log activity only:
+        // there is no index row behind it, so unreadAt must stay nil.
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let sessions: [String: TaskMonitor.SessionState] = [
+            "sess_ghost": .init(lastActivity: t0, turnActive: true)
+        ]
+
+        let merged = TaskMonitor.merged(rows: [], sessions: sessions, now: t0)
+
+        #expect(merged.count == 1)
+        #expect(merged[0].id == "sess_ghost")
+        #expect(merged[0].unreadAt == nil)
     }
 
     // MARK: - activeStatusGroups (pure grouping seam)

@@ -242,9 +242,12 @@ struct QuotaMenuContent: View {
 
     /// The tasks block: a quiet uppercase label header, then rows
     /// grouped by status — running work first, then rows that need
-    /// attention, then the latest completed (a status panel, not a
-    /// history log; its count is settings-driven — default 3, range
-    /// 0–10, and 0 hides the group; empty groups hide entirely).
+    /// attention, then the latest finished-but-unviewed work (the
+    /// client's unread dot drives membership: viewing the task in the
+    /// ZCode client clears the dot, so viewed completions leave the
+    /// group on the next poll — a status panel, not a history log; its
+    /// count is settings-driven — default 3, range 0–10, and 0 hides
+    /// the group; empty groups hide entirely).
     /// The running and attention groups share today's 8-row activity
     /// budget, split by
     /// `TaskMonitor.activeStatusGroups` — one app-wide definition of
@@ -277,10 +280,14 @@ struct QuotaMenuContent: View {
             Array(activeTasks),
             stalled: taskMonitor?.stalledTaskIDs ?? []
         )
-        // Completed status panel: the settings-driven latest few, not a
-        // history log (0 empties the group and taskGroup hides it).
+        // Finished-but-unviewed panel: the client's unread dot
+        // (`unread_at`) — viewing the task in the client clears the dot
+        // and the row leaves on the next poll. The cap is
+        // settings-driven (0 empties the group; taskGroup hides it).
         let completedLimit = settings?.completedTasksLimit ?? 3
-        let completedTasks = tasks.filter { $0.status == .completed }.prefix(completedLimit)
+        let completedTasks = tasks
+            .filter { $0.status == .completed && $0.unreadAt != nil }
+            .prefix(completedLimit)
         if taskMonitor?.lastError != nil {
             Text("Tasks unavailable")
                 .font(.caption)
@@ -673,7 +680,9 @@ private struct QuotaHeader: View {
 /// the app remains the "Open" button in the popover). The "!"
 /// marks needs_attention rows and stalled log sessions alike (it wins
 /// over the running reading); "▶" marks running-kind work; completed
-/// rows carry a quiet secondary check mark (never green — red stays
+/// rows — here always finished-but-unviewed work (viewed tasks exit
+/// the group by design; the client's unread dot clears on view) —
+/// carry a quiet secondary check mark (never green — red stays
 /// reserved for attention); "·" is the defensive default for statuses
 /// the grouping never passes through. The "+N" segment appears only
 /// while subagent sessions are working under the task; their attributed
@@ -689,7 +698,8 @@ private struct TaskRow: View {
         case running
         /// Needs the user (needs_attention or stalled) — "!", red, bold.
         case attention
-        /// Finished work — check mark, secondary, quiet.
+        /// Finished work the user hasn't viewed yet — check mark,
+        /// secondary, quiet.
         case completed
         /// Everything else — "·", secondary.
         case idle

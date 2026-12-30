@@ -144,7 +144,7 @@ struct SettingsView: View {
             } header: {
                 Text("Menu bar")
             } footer: {
-                Text("The counter next to ▸ shows running tasks plus active subagents; hiding it keeps the ▸ indicator itself visible. Completed tasks are kept in the popover for reference only; 0 hides the group. Range: 0–10.")
+                Text("The counter next to ▸ shows running tasks plus active subagents; hiding it keeps the ▸ indicator itself visible. The completed group shows finished tasks you haven't viewed yet in the ZCode client; 0 hides the group. Range: 0–10.")
             }
 
             Section {
